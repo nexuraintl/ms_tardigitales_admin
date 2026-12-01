@@ -1,9 +1,15 @@
 import hashlib
+import hmac
 import logging
 from datetime import datetime, date
 from typing import Dict, Any, Optional, Tuple
 from fastapi import HTTPException, status
-from app.constants import CAMERCLOUD_ENABLED, CAMERCLOUD_FALLBACK_UNSIGNED
+from app.constants import (
+    CAMERCLOUD_ENABLED,
+    CAMERCLOUD_FALLBACK_UNSIGNED,
+    CARD_SECURITY_SALT,
+    PUBLIC_CERT_VERIFY_BASE_URL,
+)
 from app.repositories.certificados_repository import CertificadosRepository
 from app.services.camercloud_signature_service import (
     CamercloudError,
@@ -201,6 +207,14 @@ class CertificadosService:
         if "firma_director" not in data and config_inst.get("firma_director"):
             data["firma_director"] = config_inst["firma_director"]
 
+        token_verificacion = hmac.new(
+            CARD_SECURITY_SALT.encode("utf-8"),
+            f"JCC-CERT:{n_cert.strip().upper()}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
+        data["token_verificacion"] = token_verificacion
+        data["qr_url"] = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verificacion}"
+
         raw_pdf_bytes = self.pdf_service.generar_pdf(data)
         pdf_bytes = raw_pdf_bytes
         signature_code: Optional[str] = None
@@ -258,6 +272,7 @@ class CertificadosService:
             "origen": "GENERADO" if data.get("Nuevo", True) else "REGENERADO",
             "ruta_pdf": f"certificados/{n_cert}.pdf",
             "hash_sha256": pdf_hash,
+            "token_verificacion": token_verificacion,
             "signature_code": signature_code,
             "auth_code": auth_code,
             "firmado_camercloud": firmado_camercloud,
