@@ -345,7 +345,18 @@ class TarjetasRepository:
                         conditions.append("LOWER(ttc.estado_contador) = LOWER(%s)")
                         params.append(extra["estado_contador"])
                     if extra.get("tipo_asociado"):
-                        t_asoc = extra["tipo_asociado"].strip()
+                        raw_t = extra["tipo_asociado"].strip()
+                        norm_t = raw_t.lower().replace("ó", "o").replace("í", "i").replace("á", "a").replace("é", "e").replace("ú", "u")
+                        tipo_map = {
+                            "primera vez": "primeraVez",
+                            "primera_vez": "primeraVez",
+                            "primeravez": "primeraVez",
+                            "sustitucion": "sustitucion",
+                            "duplicado": "duplicado",
+                            "modificacion": "modificacion",
+                            "renovacion": "renovacion",
+                        }
+                        t_asoc = tipo_map.get(norm_t, raw_t)
                         conditions.append("(LOWER(ttc.tipo_asociado) = LOWER(%s) OR (%s = 'primeraVez' AND (ttc.tipo_asociado IS NULL OR ttc.tipo_asociado = '')))")
                         params.extend([t_asoc, t_asoc])
                     if extra.get("version_firma") is not None and str(extra.get("version_firma")).strip() != "":
@@ -432,7 +443,18 @@ class TarjetasRepository:
                         conditions.append("LOWER(tts.estado_sociedad) = LOWER(%s)")
                         params.append(extra["estado_sociedad"])
                     if extra.get("tipo_asociado"):
-                        t_asoc = extra["tipo_asociado"].strip()
+                        raw_t = extra["tipo_asociado"].strip()
+                        norm_t = raw_t.lower().replace("ó", "o").replace("í", "i").replace("á", "a").replace("é", "e").replace("ú", "u")
+                        tipo_map = {
+                            "primera vez": "primeraVez",
+                            "primera_vez": "primeraVez",
+                            "primeravez": "primeraVez",
+                            "sustitucion": "sustitucion",
+                            "duplicado": "duplicado",
+                            "modificacion": "modificacion",
+                            "renovacion": "renovacion",
+                        }
+                        t_asoc = tipo_map.get(norm_t, raw_t)
                         conditions.append("(LOWER(tts.tipo_asociado) = LOWER(%s) OR (%s = 'primeraVez' AND (tts.tipo_asociado IS NULL OR tts.tipo_asociado = '')))")
                         params.extend([t_asoc, t_asoc])
                     if extra.get("version_firma") is not None and str(extra.get("version_firma")).strip() != "":
