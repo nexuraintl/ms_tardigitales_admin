@@ -242,34 +242,26 @@ class CertificadoPdfService:
         c.setFillColor(colors.black)
         c.drawCentredString(306.0, 620.247, "Certificado No:")
 
-        # 4. Círculos de Seguridad con los Dígitos del Certificado
+        # 4. Círculos de Seguridad con los Dígitos del Certificado (estilo limpio de referencia)
         n_chars = len(n_cert)
-        step = 22.78
-        badge_w = 20.0
-        total_w = (n_chars - 1) * step + badge_w
-        start_x = 306.0 - (total_w / 2.0)
-        y_badge_base = 596.177
+        if n_chars > 0:
+            max_span = 456.0
+            step = min(32.0, max_span / max(n_chars - 1, 1)) if n_chars > 1 else 0.0
+            radius = 11.0 if step >= 26.0 else 9.5
+            total_w = (n_chars - 1) * step
+            start_cx = 306.0 - (total_w / 2.0)
+            cy = 603.5
 
-        for i, char in enumerate(n_cert):
-            bx = start_x + (i * step)
-            cx = bx + 10.0
-            cy = y_badge_base + 10.0
+            for i, char in enumerate(n_cert):
+                cx = start_cx + (i * step)
+                c.setStrokeColor(colors.HexColor("#334155"))
+                c.setFillColor(colors.white)
+                c.setLineWidth(0.85)
+                c.circle(cx, cy, radius, stroke=1, fill=1)
 
-            # Círculo exterior con borde azul acero
-            c.setStrokeColor(colors.HexColor("#8EAFDF"))
-            c.setFillColor(colors.HexColor("#F4F8FD"))
-            c.setLineWidth(1.0)
-            c.circle(cx, cy, 10.0, stroke=1, fill=1)
-
-            # Anillo concéntrico interior suave
-            c.setStrokeColor(colors.HexColor("#BFD5F5"))
-            c.setLineWidth(0.6)
-            c.circle(cx, cy, 8.4, stroke=1, fill=0)
-
-            # Carácter centrado en azul marino oficial
-            c.setFont("Helvetica-Bold", 10)
-            c.setFillColor(colors.HexColor("#0B2554"))
-            c.drawCentredString(cx, cy - 3.5, char)
+                c.setFont("Helvetica-Bold", 9.5)
+                c.setFillColor(colors.HexColor("#0B2554"))
+                c.drawCentredString(cx, cy - 3.3, char)
 
         # 5. Textos Institucionales Centrados
         c.setFont("Helvetica-Bold", 10)
@@ -411,39 +403,44 @@ class CertificadoPdfService:
             c.setFillColor(colors.black)
             c.drawCentredString(306.0, 214.905, cargo_director)
 
-        # 11. Validez Legal Digital (Marco Normativo)
-        c.setFont("Helvetica", 10)
-        c.drawCentredString(306.0, 175.309, "ESTE CERTIFICADO DIGITAL TIENE PLENA VALIDEZ DE CONFORMIDAD CON LO")
-        c.drawCentredString(306.0, 164.059, "ESTABLECIDO EN EL ARTICULO 2 DE LA LEY 527 DE 1999, DECRETO UNICO")
-        c.drawCentredString(306.0, 152.809, "REGLAMENTARIO 1074 DE 2015 Y ARTICULO 6 PARAGRAFO 3 DE LA LEY 962 DEL 2005")
-
-        # 12. Mecanismo de Verificación y Consulta
-        c.drawCentredString(306.0, 127.386, "Para confirmar los datos y veracidad de este certificado, lo puede consultar en la página web")
-        c.drawCentredString(306.0, 116.136, "www.jcc.gov.co digitando el número del certificado")
-
-        # 13. Código QR de Verificación Pública (esquina inferior derecha, antes de firma digital ONAC)
+        # 11. Validez Legal Digital y Mecanismo de Verificación (Columna izquierda, alineada con bloque QR)
         qr_url = str(cert_data.get("qr_url") or "").strip()
         if not qr_url:
             token_verif = str(cert_data.get("token_verificacion") or "").strip()
             if token_verif:
                 qr_url = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verif}"
+
+        legal_center_x = 268.0 if qr_url else 306.0
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica", 8.2)
+        c.drawCentredString(legal_center_x, 177.0, "ESTE CERTIFICADO DIGITAL TIENE PLENA VALIDEZ DE CONFORMIDAD")
+        c.drawCentredString(legal_center_x, 166.0, "CON LO ESTABLECIDO EN EL ARTICULO 2 DE LA LEY 527 DE 1999,")
+        c.drawCentredString(legal_center_x, 155.0, "DECRETO UNICO REGLAMENTARIO 1074 DE 2015 Y ARTICULO 6")
+        c.drawCentredString(legal_center_x, 144.0, "PARAGRAFO 3 DE LA LEY 962 DEL 2005")
+
+        # 12. Mecanismo de Verificación y Consulta
+        c.setFont("Helvetica", 8.0)
+        c.drawCentredString(legal_center_x, 124.0, "Para confirmar los datos y veracidad de este certificado,")
+        c.drawCentredString(legal_center_x, 113.0, "consulte directamente en www.jcc.gov.co o escaneando el código QR.")
+
+        # 13. Código QR de Verificación Pública (columna inferior derecha con línea divisoria vertical)
         if qr_url:
-            self._draw_qr_verificacion(c, qr_url, x_right)
+            self._draw_qr_verificacion(c, qr_url)
 
         c.save()
         return buffer.getvalue()
 
     @staticmethod
-    def _draw_qr_verificacion(c: canvas.Canvas, qr_url: str, x_right: float) -> None:
+    def _draw_qr_verificacion(c: canvas.Canvas, qr_url: str) -> None:
         """
-        Dibuja el bloque de código QR en la esquina inferior derecha de la hoja carta,
-        sin superponerse a los textos legales ni a la firma, con la leyenda oficial:
-        «Escanee para verificar el certificado».
+        Dibuja el bloque de código QR en la esquina inferior derecha alineado con el bloque
+        de validez legal (fiel al diseño oficial Certificado_QR), con línea vertical divisoria
+        y leyenda oficial «Escanee para verificar el certificado».
         """
         qr = qrcode.QRCode(
             version=None,
             error_correction=qrcode.constants.ERROR_CORRECT_M,
-            box_size=8,
+            box_size=10,
             border=2,
         )
         qr.add_data(qr_url)
@@ -455,29 +452,36 @@ class CertificadoPdfService:
         qr_buf.seek(0)
         qr_reader = ImageReader(qr_buf)
 
-        box_w = 82.0
-        box_h = 88.0
-        box_x = x_right - box_w  # Alineado con el margen derecho (526.961)
-        box_y = 18.0             # Tope superior en y=106.0 (debajo de y=116.136)
+        box_x = 484.0
+        box_y = 73.0
+        box_w = 104.0
+        box_h = 114.0
+        center_x = box_x + (box_w / 2.0)
 
         c.saveState()
+        # Línea vertical divisoria a la izquierda del bloque QR
+        sep_x = box_x - 9.0
+        c.setStrokeColor(colors.HexColor("#1E3A6D"))
+        c.setLineWidth(0.85)
+        c.line(sep_x, box_y + 2.0, sep_x, box_y + box_h - 2.0)
+
         # Marco blanco redondeado con borde azul institucional
         c.setFillColor(colors.white)
         c.setStrokeColor(colors.HexColor("#1E3A6D"))
-        c.setLineWidth(0.9)
-        c.roundRect(box_x, box_y, box_w, box_h, 5.5, stroke=1, fill=1)
+        c.setLineWidth(0.95)
+        c.roundRect(box_x, box_y, box_w, box_h, 6.0, stroke=1, fill=1)
 
-        # Imagen QR centrada en la parte superior del recuadro
-        qr_size = 62.0
+        # Imagen QR grande y nítida centrada en la parte superior del recuadro
+        qr_size = 82.0
         qr_x = box_x + (box_w - qr_size) / 2.0
-        qr_y = box_y + 21.0
+        qr_y = box_y + 26.5
         c.drawImage(qr_reader, qr_x, qr_y, width=qr_size, height=qr_size, preserveAspectRatio=True, mask="auto")
 
-        # Leyenda oficial exigida por HU Parte 2
-        center_x = box_x + (box_w / 2.0)
+        # Leyenda oficial debajo del QR
         c.setFillColor(colors.HexColor("#0B2554"))
-        c.setFont("Helvetica-Bold", 5.8)
-        c.drawCentredString(center_x, box_y + 12.5, "Escanee para verificar")
-        c.drawCentredString(center_x, box_y + 5.5, "el certificado")
+        c.setFont("Helvetica-Bold", 6.2)
+        c.drawCentredString(center_x, 89.0, "ESCANEE PARA VERIFICAR")
+        c.setFont("Helvetica", 6.1)
+        c.drawCentredString(center_x, 80.0, "EL CERTIFICADO")
         c.restoreState()
 
