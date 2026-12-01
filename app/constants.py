@@ -97,6 +97,11 @@ PUBLIC_CERT_VERIFY_BASE_URL: str = (
     if APP_ENV == "local"
     else "https://preproduccion9-jcc.nexura.com.co/user/tardigitales/certificados/verificar"
 )
+PUBLIC_TARJETA_VERIFY_BASE_URL: str = (
+    "http://local-jcc.nexura.com.co/user/tardigitales/verificar"
+    if APP_ENV == "local"
+    else "https://preproduccion9-jcc.nexura.com.co/user/tardigitales/verificar"
+)
 PUBLIC_CERT_ALLOW_EXPIRED_DOWNLOAD: bool = True
 PUBLIC_CERT_VIGENCIA_MESES: int = 3
 
