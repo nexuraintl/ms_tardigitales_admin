@@ -242,26 +242,34 @@ class CertificadoPdfService:
         c.setFillColor(colors.black)
         c.drawCentredString(306.0, 620.247, "Certificado No:")
 
-        # 4. Círculos de Seguridad con los Dígitos del Certificado (estilo limpio de referencia)
+        # 4. Círculos de Seguridad con los Dígitos del Certificado
         n_chars = len(n_cert)
-        if n_chars > 0:
-            max_span = 456.0
-            step = min(32.0, max_span / max(n_chars - 1, 1)) if n_chars > 1 else 0.0
-            radius = 11.0 if step >= 26.0 else 9.5
-            total_w = (n_chars - 1) * step
-            start_cx = 306.0 - (total_w / 2.0)
-            cy = 603.5
+        step = 22.78
+        badge_w = 20.0
+        total_w = (n_chars - 1) * step + badge_w
+        start_x = 306.0 - (total_w / 2.0)
+        y_badge_base = 596.177
 
-            for i, char in enumerate(n_cert):
-                cx = start_cx + (i * step)
-                c.setStrokeColor(colors.HexColor("#334155"))
-                c.setFillColor(colors.white)
-                c.setLineWidth(0.85)
-                c.circle(cx, cy, radius, stroke=1, fill=1)
+        for i, char in enumerate(n_cert):
+            bx = start_x + (i * step)
+            cx = bx + 10.0
+            cy = y_badge_base + 10.0
 
-                c.setFont("Helvetica-Bold", 9.5)
-                c.setFillColor(colors.HexColor("#0B2554"))
-                c.drawCentredString(cx, cy - 3.3, char)
+            # Círculo exterior con borde azul acero
+            c.setStrokeColor(colors.HexColor("#8EAFDF"))
+            c.setFillColor(colors.HexColor("#F4F8FD"))
+            c.setLineWidth(1.0)
+            c.circle(cx, cy, 10.0, stroke=1, fill=1)
+
+            # Anillo concéntrico interior suave
+            c.setStrokeColor(colors.HexColor("#BFD5F5"))
+            c.setLineWidth(0.6)
+            c.circle(cx, cy, 8.4, stroke=1, fill=0)
+
+            # Carácter centrado en azul marino oficial
+            c.setFont("Helvetica-Bold", 10)
+            c.setFillColor(colors.HexColor("#0B2554"))
+            c.drawCentredString(cx, cy - 3.5, char)
 
         # 5. Textos Institucionales Centrados
         c.setFont("Helvetica-Bold", 10)
