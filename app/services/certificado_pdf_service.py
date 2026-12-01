@@ -9,6 +9,7 @@ import io
 import base64
 from datetime import datetime, date
 from typing import Dict, Any, List, Optional
+import qrcode
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib import colors
@@ -16,6 +17,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.platypus import Paragraph
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_JUSTIFY
+from app.constants import PUBLIC_CERT_VERIFY_BASE_URL
 
 
 class CertificadoPdfService:
@@ -419,6 +421,63 @@ class CertificadoPdfService:
         c.drawCentredString(306.0, 127.386, "Para confirmar los datos y veracidad de este certificado, lo puede consultar en la página web")
         c.drawCentredString(306.0, 116.136, "www.jcc.gov.co digitando el número del certificado")
 
+        # 13. Código QR de Verificación Pública (esquina inferior derecha, antes de firma digital ONAC)
+        qr_url = str(cert_data.get("qr_url") or "").strip()
+        if not qr_url:
+            token_verif = str(cert_data.get("token_verificacion") or "").strip()
+            if token_verif:
+                qr_url = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verif}"
+        if qr_url:
+            self._draw_qr_verificacion(c, qr_url, x_right)
+
         c.save()
         return buffer.getvalue()
+
+    @staticmethod
+    def _draw_qr_verificacion(c: canvas.Canvas, qr_url: str, x_right: float) -> None:
+        """
+        Dibuja el bloque de código QR en la esquina inferior derecha de la hoja carta,
+        sin superponerse a los textos legales ni a la firma, con la leyenda oficial:
+        «Escanee para verificar el certificado».
+        """
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=8,
+            border=2,
+        )
+        qr.add_data(qr_url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#0B2554", back_color="#FFFFFF").convert("RGB")
+
+        qr_buf = io.BytesIO()
+        img.save(qr_buf, format="PNG")
+        qr_buf.seek(0)
+        qr_reader = ImageReader(qr_buf)
+
+        box_w = 82.0
+        box_h = 88.0
+        box_x = x_right - box_w  # Alineado con el margen derecho (526.961)
+        box_y = 18.0             # Tope superior en y=106.0 (debajo de y=116.136)
+
+        c.saveState()
+        # Marco blanco redondeado con borde azul institucional
+        c.setFillColor(colors.white)
+        c.setStrokeColor(colors.HexColor("#1E3A6D"))
+        c.setLineWidth(0.9)
+        c.roundRect(box_x, box_y, box_w, box_h, 5.5, stroke=1, fill=1)
+
+        # Imagen QR centrada en la parte superior del recuadro
+        qr_size = 62.0
+        qr_x = box_x + (box_w - qr_size) / 2.0
+        qr_y = box_y + 21.0
+        c.drawImage(qr_reader, qr_x, qr_y, width=qr_size, height=qr_size, preserveAspectRatio=True, mask="auto")
+
+        # Leyenda oficial exigida por HU Parte 2
+        center_x = box_x + (box_w / 2.0)
+        c.setFillColor(colors.HexColor("#0B2554"))
+        c.setFont("Helvetica-Bold", 5.8)
+        c.drawCentredString(center_x, box_y + 12.5, "Escanee para verificar")
+        c.drawCentredString(center_x, box_y + 5.5, "el certificado")
+        c.restoreState()
 

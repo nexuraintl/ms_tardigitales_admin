@@ -127,7 +127,7 @@ class CertificadosRepository:
                 sql = f"""
                     SELECT id, client_id, n_certificado, tipo, documento, nombre_titular, 
                            fecha_generacion, fecha_firma_onac, estado, payload_detalles, origen,
-                           ruta_pdf, hash_sha256, signature_code, auth_code{pdf_col}
+                           ruta_pdf, hash_sha256, token_verificacion, signature_code, auth_code{pdf_col}
                     FROM tn_tarjetavirtual_certificados_expedidos
                     WHERE n_certificado = %s
                     LIMIT 1
@@ -153,11 +153,12 @@ class CertificadosRepository:
                     "origen": row[10],
                     "ruta_pdf": row[11],
                     "hash_sha256": row[12],
-                    "signature_code": row[13],
-                    "auth_code": row[14],
+                    "token_verificacion": row[13],
+                    "signature_code": row[14],
+                    "auth_code": row[15],
                 }
                 if include_pdf:
-                    result["pdf_bytes"] = _decode_pdf_blob(row[15])
+                    result["pdf_bytes"] = _decode_pdf_blob(row[16])
                 return result
         finally:
             conn.close()
@@ -170,8 +171,8 @@ class CertificadosRepository:
                     INSERT INTO tn_tarjetavirtual_certificados_expedidos
                     (client_id, n_certificado, tipo, documento, nombre_titular, fecha_generacion,
                      fecha_firma_onac, estado, payload_detalles, origen, ruta_pdf, hash_sha256,
-                     signature_code, auth_code, contenido_pdf)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     token_verificacion, signature_code, auth_code, contenido_pdf)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                     nombre_titular = VALUES(nombre_titular),
                     fecha_firma_onac = COALESCE(VALUES(fecha_firma_onac), fecha_firma_onac),
@@ -179,6 +180,7 @@ class CertificadosRepository:
                     payload_detalles = VALUES(payload_detalles),
                     ruta_pdf = VALUES(ruta_pdf),
                     hash_sha256 = VALUES(hash_sha256),
+                    token_verificacion = COALESCE(token_verificacion, VALUES(token_verificacion)),
                     signature_code = COALESCE(VALUES(signature_code), signature_code),
                     auth_code = COALESCE(VALUES(auth_code), auth_code),
                     contenido_pdf = COALESCE(VALUES(contenido_pdf), contenido_pdf),
@@ -197,6 +199,7 @@ class CertificadosRepository:
                     data.get("origen", "GENERADO"),
                     data.get("ruta_pdf"),
                     data.get("hash_sha256"),
+                    data.get("token_verificacion"),
                     data.get("signature_code"),
                     data.get("auth_code"),
                     _encode_pdf_blob(data.get("pdf_bytes")),

@@ -111,3 +111,9 @@ ALTER TABLE `tn_tarjetavirtual_contadores`
 ALTER TABLE `tn_tarjetavirtual_sociedades`
   ADD COLUMN IF NOT EXISTS `consecutivo_soporte_activacion` INT(11) NULL DEFAULT NULL AFTER `token_verificacion`;
 
+-- [2026-12-01] Token público opaco de verificación QR para certificados expedidos (HU Verificación Pública de Certificados Parte 2)
+ALTER TABLE `tn_tarjetavirtual_certificados_expedidos`
+  ADD COLUMN IF NOT EXISTS `token_verificacion` VARCHAR(64) NULL DEFAULT NULL AFTER `hash_sha256`,
+  ADD UNIQUE KEY IF NOT EXISTS `uk_cert_token_verif` (`token_verificacion`);
+
+
