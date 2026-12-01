@@ -357,7 +357,7 @@ class TarjetasService:
             print(f"[TarjetasService] Advertencia cargando firma por version_firma en generar_pdf_tarjeta: {e_vf}")
 
         from app.services.pdf_generator_service import PdfGeneratorService
-        pdf_bytes = PdfGeneratorService.generar_pdf_tarjeta(datos_combinados)
+        pdf_bytes = PdfGeneratorService.generar_pdf_tarjeta(datos_combinados, tipo_tarjeta=tipo_str)
 
         prefijo = "sociedad" if is_sociedad else "contador"
         id_val = tarjeta.get("nit") or tarjeta.get("inscripcion") if is_sociedad else tarjeta.get("no_tarjeta") or tarjeta.get("no_documento") or tarjeta_id
@@ -408,7 +408,7 @@ class TarjetasService:
             print(f"[TarjetasService] Advertencia cargando firma por version_firma en generar_pdf_tarjeta: {e_vf}")
 
         from app.services.pdf_generator_service import PdfGeneratorService
-        pdf_bytes = PdfGeneratorService.generar_pdf_tarjeta(datos_combinados)
+        pdf_bytes = PdfGeneratorService.generar_pdf_tarjeta(datos_combinados, tipo_tarjeta=tipo_str)
 
         prefijo = "sociedad" if is_sociedad else "contador"
         id_val = tarjeta.get("nit") or tarjeta.get("inscripcion") if is_sociedad else tarjeta.get("no_tarjeta") or tarjeta.get("no_documento") or "cert"
