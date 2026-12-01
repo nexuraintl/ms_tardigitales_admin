@@ -193,15 +193,21 @@ class PdfGeneratorService:
             return ""
 
     @classmethod
-    def generar_pdf_tarjeta(cls, tarjeta: dict, tipo_tarjeta: str = "contadores") -> bytes:
+    def generar_pdf_tarjeta(cls, tarjeta: dict, tipo_tarjeta: str = None) -> bytes:
         """Alias para generar_pdf_tarjeta_pdfa."""
         return cls.generar_pdf_tarjeta_pdfa(tarjeta, tipo_tarjeta)
 
     @classmethod
-    def generar_pdf_tarjeta_pdfa(cls, tarjeta: dict, tipo_tarjeta: str = "contadores") -> bytes:
+    def generar_pdf_tarjeta_pdfa(cls, tarjeta: dict, tipo_tarjeta: str = None) -> bytes:
         """
         Genera el PDF oficial en estándar PDF/A-2b a partir de la plantilla Figma borderless.svg.
         """
+        raw_tipo = str(tipo_tarjeta or tarjeta.get("tipo_tarjeta") or "").strip().lower()
+        if raw_tipo in ("sociedades", "sociedad") or (not raw_tipo and bool(tarjeta.get("nit") or tarjeta.get("razon_social"))):
+            tipo_tarjeta = "sociedades"
+        else:
+            tipo_tarjeta = "contadores"
+
         # 1. Leer plantilla SVG oficial
         svg_path = cls._get_asset_path("borderless.svg")
         if not os.path.exists(svg_path):
@@ -251,8 +257,9 @@ class PdfGeneratorService:
 
         # Etiquetas dinámicas según tipo
         lbl_tarjeta = "Tarjeta profesional" if tipo_tarjeta == "contadores" else "Número de registro"
-        lbl_doc = "Cédula de Ciudadanía" if tipo_tarjeta == "contadores" else "NIT"
-        lbl_ies = "Institución de Educación Superior" if tipo_tarjeta == "contadores" else "Tipo de sociedad"
+        lbl_nombre = "Nombre" if tipo_tarjeta == "contadores" else "Razón social"
+        lbl_doc = "Cédula de ciudadanía" if tipo_tarjeta == "contadores" else "NIT"
+        lbl_ies = "Institución de educación superior" if tipo_tarjeta == "contadores" else "Tipo de registro"
 
         # 6. ALINEAR PERFECTAMENTE LA COLUMNA DERECHA (Requerimiento 3: text-anchor="end" x="458")
         svg = re.sub(
@@ -303,7 +310,7 @@ class PdfGeneratorService:
         # Fila Nombre / Cédula de Ciudadanía
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Nombre</tspan>\s*</text>',
-            '<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="252">Nombre</tspan></text>',
+            f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="252">{lbl_nombre}</tspan></text>',
             svg
         )
 
@@ -446,10 +453,13 @@ class PdfGeneratorService:
             or tarjeta.get("hash_registro")
             or ""
         )
-        raw_base = str(tarjeta.get("base_url") or "https://preproduccion9.jcc.nexura.com.co").strip()
+        from app.constants import PUBLIC_TARJETA_VERIFY_BASE_URL
+        raw_base = str(tarjeta.get("base_url") or "").strip()
         m_origin = re.match(r"^(https?://[^/]+)", raw_base)
-        base_url = m_origin.group(1) if m_origin else "https://preproduccion9.jcc.nexura.com.co"
-        qr_url = f"{base_url}/tarjetas-digitales/verificar?token={token_verif}"
+        if m_origin:
+            qr_url = f"{m_origin.group(1)}/user/tardigitales/verificar?token={token_verif}"
+        else:
+            qr_url = f"{PUBLIC_TARJETA_VERIFY_BASE_URL.rstrip('/')}?token={token_verif}"
         qr = qrcode.QRCode(
             version=1,
             error_correction=qrcode.constants.ERROR_CORRECT_M,
