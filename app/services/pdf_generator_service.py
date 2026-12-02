@@ -457,7 +457,7 @@ class PdfGeneratorService:
         raw_base = str(tarjeta.get("base_url") or "").strip()
         m_origin = re.match(r"^(https?://[^/]+)", raw_base)
         if m_origin:
-            qr_url = f"{m_origin.group(1)}/user/tardigitales/verificar?token={token_verif}"
+            qr_url = f"{m_origin.group(1)}/tarjetas-digitales/verificar?token={token_verif}"
         else:
             qr_url = f"{PUBLIC_TARJETA_VERIFY_BASE_URL.rstrip('/')}?token={token_verif}"
         qr = qrcode.QRCode(

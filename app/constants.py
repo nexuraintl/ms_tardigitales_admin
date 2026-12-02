@@ -93,14 +93,14 @@ CAMERCLOUD_FALLBACK_UNSIGNED: bool = os.getenv("CAMERCLOUD_FALLBACK_UNSIGNED", "
 # Configurado por código / APP_ENV (sin depender de variables en .env)
 # =============================================================================
 PUBLIC_CERT_VERIFY_BASE_URL: str = (
-    "http://local-jcc.nexura.com.co/user/tardigitales/certificados/verificar"
+    "http://local-jcc.nexura.com.co/tarjetas-digitales/certificados/verificar"
     if APP_ENV == "local"
-    else "https://preproduccion9-jcc.nexura.com.co/user/tardigitales/certificados/verificar"
+    else "https://preproduccion9-jcc.nexura.com.co/tarjetas-digitales/certificados/verificar"
 )
 PUBLIC_TARJETA_VERIFY_BASE_URL: str = (
-    "http://local-jcc.nexura.com.co/user/tardigitales/verificar"
+    "http://local-jcc.nexura.com.co/tarjetas-digitales/verificar"
     if APP_ENV == "local"
-    else "https://preproduccion9-jcc.nexura.com.co/user/tardigitales/verificar"
+    else "https://preproduccion9-jcc.nexura.com.co/tarjetas-digitales/verificar"
 )
 PUBLIC_CERT_ALLOW_EXPIRED_DOWNLOAD: bool = True
 PUBLIC_CERT_VIGENCIA_MESES: int = 3
