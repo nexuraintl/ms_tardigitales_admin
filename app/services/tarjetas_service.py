@@ -1219,6 +1219,91 @@ class TarjetasService:
             "auditoria": res_upd["auditoria"]
         }
 
+    async def regenerar_tarjeta(
+        self,
+        tarjeta_id: int,
+        tipo_tarjeta: str = "contadores",
+        usuario: str = "admin",
+        client_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        HU-JCC-010: Regeneración de credencial digital en estado 'Emitida'.
+        Rota hash_sha256 y token_verificacion, registra en historial de estados
+        y envía nuevamente el correo 'Tu tarjeta digital está lista para ser activada - UAE JCC'.
+        """
+        from app.services.notificacion_activacion_service import despachar_correo_activacion
+
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+        tarjeta = await self.repository.get_by_id(tarjeta_id, tipo_norm, client_id)
+        if not tarjeta:
+            raise PipelineException(
+                etapa="REGISTRO_NO_ENCONTRADO",
+                mensaje="No se encontró el registro de la tarjeta seleccionada en la base de datos.",
+                cliente_id=client_id,
+                status_code=status.HTTP_404_NOT_FOUND
+            )
+
+        estado_actual = str(tarjeta.get("estado_tarjeta") or tarjeta.get("estado") or "").strip()
+        if estado_actual.lower() != "emitida":
+            raise PipelineException(
+                etapa="ESTADO_NO_PERMITIDO",
+                mensaje="Solo se permite regenerar credenciales que se encuentren en estado Emitida.",
+                cliente_id=client_id,
+                status_code=status.HTTP_400_BAD_REQUEST
+            )
+
+        res_regen = await self.repository.regenerar_tarjeta(
+            tarjeta_id=tarjeta_id,
+            tipo_tarjeta=tipo_norm,
+            usuario=usuario,
+            client_id=client_id
+        )
+        if not res_regen or not res_regen.get("tarjeta"):
+            raise PipelineException(
+                etapa="REGENERACION_FALLIDA",
+                mensaje="No fue posible regenerar la credencial seleccionada.",
+                cliente_id=client_id,
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        t_upd = res_regen["tarjeta"]
+        correo_tit = str(t_upd.get("correo") or tarjeta.get("correo") or "").strip()
+        if tipo_norm == "sociedades":
+            nombre_tit = str(t_upd.get("razon_social") or "Sociedad de Contadores").strip()
+        else:
+            nombre_tit = (
+                f"{t_upd.get('nombres') or ''} {t_upd.get('primer_apellido') or ''}".strip()
+                or str(t_upd.get("nombre_completo") or "").strip()
+                or "Contador Público"
+            )
+
+        mail_result = await despachar_correo_activacion(
+            correo=correo_tit,
+            nombre=nombre_tit,
+            hash_sha256=res_regen["hash_sha256"]
+        )
+
+        mail_status = str((mail_result or {}).get("status") or "").lower()
+        if mail_status == "omitted":
+            mensaje_resp = (
+                "Credencial regenerada correctamente. No se envió el correo de activación "
+                "porque el registro no tiene un correo electrónico válido."
+            )
+        elif mail_status == "error":
+            mensaje_resp = (
+                "Credencial regenerada correctamente, pero ocurrió un inconveniente al enviar "
+                "el correo de activación."
+            )
+        else:
+            mensaje_resp = "Credencial regenerada correctamente y correo de activación enviado."
+
+        return {
+            "status": "success",
+            "message": mensaje_resp,
+            "data": t_upd,
+            "notificacion": mail_result
+        }
+
     async def create_institucional_version(
         self,
         data: InstitucionalConfigCreateSchema,

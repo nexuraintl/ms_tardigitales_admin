@@ -520,6 +520,41 @@ async def actualizar_datos_personales(
         client_id=client_id,
     )
 
+
+@router.post("/{id}/regenerar")
+@router.post("/regenerar/{id}")
+async def regenerar_tarjeta(
+    id: int = Path(..., ge=1, description="ID del registro de tarjeta"),
+    tipo_tarjeta: str = Query("contadores", description="Tipo de tarjeta ('contadores' o 'sociedades')"),
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    auth_ctx: AuthContext = Depends(get_auth_context),
+):
+    if (tipo_tarjeta or "").lower() in ("sociedades", "sociedad", "society"):
+        auth_ctx.ensure_any_permission(
+            PERMISSIONS.SOC_REGENERAR,
+            PERMISSIONS.REP_SOC_REGENERAR,
+        )
+    else:
+        auth_ctx.ensure_any_permission(
+            PERMISSIONS.CONT_REGENERAR,
+            PERMISSIONS.REP_CONT_REGENERAR,
+        )
+
+    user_obj = auth_ctx.user or {}
+    usuario_login = (
+        user_obj.get("login")
+        or user_obj.get("username")
+        or user_obj.get("nombre")
+        or "admin"
+    )
+
+    return await service.regenerar_tarjeta(
+        tarjeta_id=id,
+        tipo_tarjeta=tipo_tarjeta,
+        usuario=str(usuario_login),
+        client_id=client_id,
+    )
+
 @router.post(
     "/branding-credentials/institucional/create",
     dependencies=[Depends(require_permission(PERMISSIONS.BRAND_FIRMA_GUARDAR))],
