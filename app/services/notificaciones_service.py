@@ -212,44 +212,21 @@ class NotificacionesService:
             estado_norm = (payload.estado or "Programada").strip().lower()
             es_inmediata = estado_norm in ("entregada", "inmediata", "enviada")
             respetar_rango = bool(data.get("respetar_rango", True))
-            max_diario = int(data.get("max_diario") or 2)
             pospuesta_motivo: Optional[str] = None
 
             if es_inmediata:
-                # Validar rango horario y tope diario antes de despachar
-                dt_ajustado, fuera_rango = _ajustar_a_ventana_horaria(
-                    now_dt, data.get("hora_inicio"), data.get("hora_fin"), respetar_rango
-                )
-                enviadas_hoy = await self.repository.count_entregadas_hoy(
-                    canal=payload.canal,
-                    audiencia=audiencia_val,
-                    hoy_str=now_dt.strftime("%Y-%m-%d"),
-                    client_id=cid,
-                )
-                if fuera_rango:
-                    data["estado"] = "Programada"
-                    data["proxima_ejecucion"] = dt_ajustado
-                    data["ultimo_envio"] = None
-                    data["fecha"] = _format_fecha_display(dt_ajustado)
-                    pospuesta_motivo = "Fuera del rango horario permitido; programada para la próxima ventana."
-                    es_inmediata = False
-                elif max_diario > 0 and enviadas_hoy >= max_diario:
-                    prox = _siguiente_dia_en_ventana(now_dt, data.get("hora_inicio"))
-                    data["estado"] = "Programada"
-                    data["proxima_ejecucion"] = prox
-                    data["ultimo_envio"] = None
-                    data["fecha"] = _format_fecha_display(prox)
-                    pospuesta_motivo = f"Se alcanzó el máximo diario ({max_diario}); programada para mañana."
-                    es_inmediata = False
-                else:
-                    data["estado"] = "Entregada"
-                    data["proxima_ejecucion"] = None
-                    data["ultimo_envio"] = now_dt
+                # Envío inmediato: despacha enseguida sin bloquearse por rango horario ni tope diario
+                data["estado"] = "Entregada"
+                data["proxima_ejecucion"] = None
+                data["ultimo_envio"] = now_dt
+                data["fecha"] = _format_fecha_display(now_dt)
             else:
                 dt_prog = _parse_fecha_programada(data.get("fecha"), now_dt)
-                dt_prog, _ = _ajustar_a_ventana_horaria(
+                dt_prog, fuera_rango = _ajustar_a_ventana_horaria(
                     dt_prog, data.get("hora_inicio"), data.get("hora_fin"), respetar_rango
                 )
+                if fuera_rango:
+                    pospuesta_motivo = "La fecha programada estaba fuera del rango horario; se ajustó a la próxima ventana."
                 data["estado"] = "Programada"
                 data["proxima_ejecucion"] = dt_prog
                 data["ultimo_envio"] = None
@@ -268,6 +245,17 @@ class NotificacionesService:
                     tipo=payload.tipo or "Informativa",
                     client_id=cid,
                 )
+                push_fallo = fcm_result is not None and fcm_result.get("enabled") and not fcm_result.get("sent")
+                if push_fallo:
+                    data["estado"] = "Fallida"
+                    await self.repository.update_notificacion_ejecucion(
+                        notif_id=notif_id,
+                        estado="Fallida",
+                        destinatarios=destinatarios_reales,
+                        proxima_ejecucion=None,
+                        ultimo_envio=now_dt,
+                        client_id=cid,
+                    )
 
             return {
                 "status": "success",
