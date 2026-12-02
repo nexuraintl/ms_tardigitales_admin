@@ -2118,6 +2118,86 @@ class TarjetasRepository:
         finally:
             conn.close()
 
+    async def regenerar_tarjeta(
+        self,
+        tarjeta_id: int,
+        tipo_tarjeta: str = "contadores",
+        usuario: str = "admin",
+        client_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        HU-JCC-010: Regenera los tokens criptográficos (hash_sha256 y token_verificacion),
+        actualiza la fecha de emisión y versión de firma activa para una credencial en estado 'Emitida',
+        y registra el evento en tn_tarjetavirtual_estados_historial.
+        """
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+        tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
+        usuario_limpio = (str(usuario).strip() if usuario else "admin") or "admin"
+
+        conn = await get_client_connection(client_id)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                tarjeta_actual = await self._query_single_tarjeta(cursor, "id", tarjeta_id, tipo_norm)
+                if not tarjeta_actual:
+                    return None
+
+                version_firma = int(await self._get_active_version_firma(cursor))
+                token_verif = secrets.token_hex(32)
+                entropia_privada = secrets.token_hex(32)
+
+                if tipo_norm == "sociedades":
+                    raw_activacion = (
+                        f"{tarjeta_actual.get('nit')}|{tarjeta_actual.get('no_expd')}|"
+                        f"{CARD_SECURITY_SALT}|{entropia_privada}"
+                    )
+                else:
+                    raw_activacion = (
+                        f"{tarjeta_actual.get('no_tarjeta')}|{tarjeta_actual.get('no_documento')}|"
+                        f"{tarjeta_actual.get('no_expd')}|{CARD_SECURITY_SALT}|{entropia_privada}"
+                    )
+
+                hash_calc = hashlib.sha256(raw_activacion.encode("utf-8")).hexdigest()
+
+                await cursor.execute("START TRANSACTION")
+                try:
+                    await cursor.execute(
+                        f"""
+                        UPDATE {tabla}
+                        SET hash_sha256 = %s,
+                            token_verificacion = %s,
+                            version_firma = %s,
+                            fecha_emision = NOW()
+                        WHERE id = %s
+                        """,
+                        (hash_calc, token_verif, version_firma, tarjeta_id)
+                    )
+
+                    await cursor.execute(
+                        """
+                        INSERT INTO tn_tarjetavirtual_estados_historial
+                            (tarjeta_id, estado, descripcion, realizado_por)
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (
+                            tarjeta_id,
+                            "Emitida",
+                            "Credencial regenerada y correo de activación reenviado.",
+                            usuario_limpio,
+                        )
+                    )
+                    await cursor.execute("COMMIT")
+                except Exception:
+                    await cursor.execute("ROLLBACK")
+                    raise
+
+                tarjeta_actualizada = await self._query_single_tarjeta(cursor, "id", tarjeta_id, tipo_norm)
+                return {
+                    "tarjeta": tarjeta_actualizada,
+                    "hash_sha256": hash_calc,
+                }
+        finally:
+            conn.close()
+
     async def create_auditoria_api(self, data: Dict[str, Any], client_id: Optional[int] = None) -> int:
 
         conn = await get_client_connection(client_id)
