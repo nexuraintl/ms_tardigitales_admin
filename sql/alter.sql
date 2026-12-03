@@ -116,4 +116,9 @@ ALTER TABLE `tn_tarjetavirtual_certificados_expedidos`
   ADD COLUMN IF NOT EXISTS `token_verificacion` VARCHAR(64) NULL DEFAULT NULL AFTER `hash_sha256`,
   ADD UNIQUE KEY IF NOT EXISTS `uk_cert_token_verif` (`token_verificacion`);
 
+-- [2026-12-02] Código cifrado del certificado de firma digital (CamerCloud) en configuración institucional
+ALTER TABLE `tn_tarjetavirtual_configuracion_institucional`
+  ADD COLUMN IF NOT EXISTS `codigo_certificado_firma` TEXT NULL DEFAULT NULL AFTER `firma_director`;
+
+
 

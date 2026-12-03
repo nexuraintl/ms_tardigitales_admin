@@ -4,6 +4,7 @@ import math
 import hashlib
 import secrets
 from app.constants import CARD_SECURITY_SALT
+from app.core.crypto import encrypt_secret
 from datetime import datetime, timezone, timedelta
 
 COLOMBIA_TZ = timezone(timedelta(hours=-5))
@@ -1277,13 +1278,38 @@ class TarjetasRepository:
     async def update_branding_credentials_change_version(self, branding_id: int, data: Dict[str, Any], client_id: Optional[int] = None) -> None:
         conn = await get_client_connection(client_id)
         try:
-            async with conn.cursor() as cursor:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
                 version_to_publish = data.get('version_publicada')
                 observacion = data.get('observacion')
-                
+
+                if version_to_publish is None:
+                    raise ValueError("Debe especificar la versión a publicar.")
+
                 if not await self.validate_version_exists(branding_id, version_to_publish, client_id):
                     raise ValueError(f"La versión {version_to_publish} no existe en el registro (MS-3858)")
-                
+
+                await cursor.execute(
+                    """
+                    SELECT
+                        MAX(version) AS max_version,
+                        MAX(CASE WHEN publicado = 1 THEN version ELSE NULL END) AS published_version
+                    FROM tn_tarjetavirtual_configuracion_branding
+                    WHERE tipo_id = %s OR id = %s
+                    """,
+                    (branding_id, branding_id)
+                )
+                meta = await cursor.fetchone() or {}
+                max_version = meta.get("max_version")
+                published_version = meta.get("published_version")
+
+                if max_version is not None and int(version_to_publish) != int(max_version):
+                    raise ValueError(
+                        f"Solo se permite publicar la última versión guardada (v{max_version}). No es posible publicar versiones anteriores."
+                    )
+
+                if published_version is not None and int(version_to_publish) == int(published_version):
+                    raise ValueError(f"La versión v{version_to_publish} ya se encuentra publicada.")
+
                 await cursor.execute(
                     """
                     UPDATE tn_tarjetavirtual_configuracion_branding
@@ -1292,7 +1318,7 @@ class TarjetasRepository:
                     """,
                     (branding_id, branding_id)
                 )
-                
+
                 await cursor.execute(
                     """
                     UPDATE tn_tarjetavirtual_configuracion_branding
@@ -1382,6 +1408,7 @@ class TarjetasRepository:
                         nombre_director,
                         cargo_director,
                         firma_director,
+                        codigo_certificado_firma,
                         version,
                         publicado,
                         observacion,
@@ -1402,6 +1429,7 @@ class TarjetasRepository:
                             nombre_director,
                             cargo_director,
                             firma_director,
+                            codigo_certificado_firma,
                             version,
                             publicado,
                             observacion,
@@ -1428,6 +1456,7 @@ class TarjetasRepository:
                         nombre_director,
                         cargo_director,
                         firma_director,
+                        codigo_certificado_firma,
                         version,
                         publicado,
                         observacion,
@@ -1494,17 +1523,57 @@ class TarjetasRepository:
                 is_published = 1
                 await cursor.execute("UPDATE tn_tarjetavirtual_configuracion_institucional SET publicado = 0")
 
+            raw_cert_code = (data.get("codigo_certificado_firma") or "").strip()
+            encrypted_cert_code: Optional[str] = None
+
+            if raw_cert_code:
+                encrypted_cert_code = encrypt_secret(raw_cert_code)
+            else:
+                version_base = data.get("version_base")
+                if version_base is not None:
+                    await cursor.execute(
+                        """
+                        SELECT codigo_certificado_firma
+                        FROM tn_tarjetavirtual_configuracion_institucional
+                        WHERE version = %s AND codigo_certificado_firma IS NOT NULL AND codigo_certificado_firma != ''
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (int(version_base),)
+                    )
+                    base_row = await cursor.fetchone()
+                    if base_row and base_row[0]:
+                        encrypted_cert_code = base_row[0]
+
+                if not encrypted_cert_code:
+                    await cursor.execute(
+                        """
+                        SELECT codigo_certificado_firma
+                        FROM tn_tarjetavirtual_configuracion_institucional
+                        WHERE codigo_certificado_firma IS NOT NULL AND codigo_certificado_firma != ''
+                        ORDER BY publicado DESC, version DESC
+                        LIMIT 1
+                        """
+                    )
+                    prev_row = await cursor.fetchone()
+                    if prev_row and prev_row[0]:
+                        encrypted_cert_code = prev_row[0]
+
+            if not encrypted_cert_code:
+                raise ValueError("El código del certificado de firma es obligatorio para registrar la configuración institucional.")
+
             await cursor.execute(
                 """
                 INSERT INTO tn_tarjetavirtual_configuracion_institucional (
-                    nombre_director, cargo_director, firma_director,
+                    nombre_director, cargo_director, firma_director, codigo_certificado_firma,
                     version, publicado, observacion, usuario_creacion_id
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     data.get("nombre_director"),
                     data.get("cargo_director", "DIRECTOR GENERAL"),
                     data.get("firma_director"),
+                    encrypted_cert_code,
                     next_version,
                     is_published,
                     data.get("observacion"),
@@ -1550,6 +1619,7 @@ class TarjetasRepository:
                         nombre_director,
                         cargo_director,
                         firma_director,
+                        codigo_certificado_firma,
                         version,
                         publicado,
                         observacion,
@@ -1575,15 +1645,45 @@ class TarjetasRepository:
     async def publish_institucional_version(self, version_id: int, client_id: Optional[int] = None, observacion: Optional[str] = None) -> None:
         conn = await get_client_connection(client_id)
         try:
-            async with conn.cursor() as cursor:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute(
+                    """
+                    SELECT id, version, publicado
+                    FROM tn_tarjetavirtual_configuracion_institucional
+                    WHERE version = %s OR id = %s
+                    ORDER BY (version = %s) DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (version_id, version_id, version_id)
+                )
+                target = await cursor.fetchone()
+                if not target:
+                    raise ValueError(f"La versión institucional {version_id} no existe.")
+
+                target_version = int(target["version"])
+
+                await cursor.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_version FROM tn_tarjetavirtual_configuracion_institucional"
+                )
+                max_row = await cursor.fetchone() or {}
+                max_version = int(max_row.get("max_version") or 0)
+
+                if target_version != max_version:
+                    raise ValueError(
+                        f"Solo se permite publicar la última versión guardada (v{max_version}). No es posible publicar versiones anteriores."
+                    )
+
+                if bool(target.get("publicado")):
+                    raise ValueError(f"La versión v{target_version} ya se encuentra publicada.")
+
                 await cursor.execute("UPDATE tn_tarjetavirtual_configuracion_institucional SET publicado = 0")
                 await cursor.execute(
                     """
                     UPDATE tn_tarjetavirtual_configuracion_institucional
                     SET publicado = 1, observacion = %s, updated_at = NOW()
-                    WHERE id = %s OR version = %s
+                    WHERE version = %s
                     """,
-                    (observacion, version_id, version_id)
+                    (observacion, target_version)
                 )
         finally:
             conn.close()
