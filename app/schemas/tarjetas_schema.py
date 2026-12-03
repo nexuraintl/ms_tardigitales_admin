@@ -97,6 +97,8 @@ class InstitucionalConfigCreateSchema(BaseModel):
     nombre_director: str = Field(..., description="Nombre completo del Director General de la JCC")
     cargo_director: Optional[str] = Field("DIRECTOR GENERAL", description="Cargo oficial institucional")
     firma_director: Optional[str] = Field(None, description="Imagen en formato Base64 o data URI de la firma oficial")
+    codigo_certificado_firma: Optional[str] = Field(None, description="Código del certificado de firma digital. Si se omite, se hereda el valor cifrado de la versión anterior/base.")
+    version_base: Optional[int] = Field(None, description="Versión base seleccionada para heredar el código de certificado cifrado si no se reemplaza")
     publicado: Optional[bool] = Field(False, description="Indica si entra en vigencia de inmediato")
     observacion: Optional[str] = Field(None, description="Observación o justificación de la versión/publicación")
     usuario_creacion_id: Optional[int] = Field(141, description="ID del usuario creador")

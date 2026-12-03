@@ -23,6 +23,7 @@ from app.schemas.tarjetas_schema import (
 from app.integrations.jcc_client import JccClient
 from app.services.auditoria_service import AuditoriaService
 from app.constants import TipoTarjeta
+from app.core.crypto import mask_secret
 from app.core.exceptions import PipelineException
 
 class TarjetasService:
@@ -836,6 +837,13 @@ class TarjetasService:
             }
         except PipelineException:
             raise
+        except ValueError as ve:
+            raise PipelineException(
+                etapa="BRANDING_CREDENTIALS",
+                mensaje=str(ve),
+                cliente_id=client_id,
+                status_code=status.HTTP_400_BAD_REQUEST
+            )
         except Exception as e:
             print(f"[TarjetasService] Error al actualizar versión publicada {branding_credential_id}: {e}")
             raise PipelineException(
@@ -1057,6 +1065,7 @@ class TarjetasService:
                     "nombre_director": "SANDRA MILENA BARRIOS PULIDO",
                     "cargo_director": "DIRECTOR GENERAL",
                     "firma_director": None,
+                    "codigo_certificado_firma": None,
                     "version": 1,
                     "observacion": None
                 }
@@ -1065,6 +1074,7 @@ class TarjetasService:
                     "nombre_director": result.get("nombre_director") or "SANDRA MILENA BARRIOS PULIDO",
                     "cargo_director": result.get("cargo_director") or "DIRECTOR GENERAL",
                     "firma_director": result.get("firma_director"),
+                    "codigo_certificado_firma": mask_secret(result.get("codigo_certificado_firma")),
                     "version": result.get("version") or 1,
                     "observacion": result.get("observacion")
                 }
@@ -1317,6 +1327,13 @@ class TarjetasService:
                 "message": "Nueva versión institucional guardada exitosamente.",
                 "id": new_id
             }
+        except ValueError as ve:
+            raise PipelineException(
+                etapa="BRANDING_INSTITUCIONAL",
+                mensaje=str(ve),
+                cliente_id=client_id,
+                status_code=status.HTTP_400_BAD_REQUEST
+            )
         except Exception as e:
             print(f"[TarjetasService] Error al crear versión institucional: {e}")
             raise PipelineException(
@@ -1339,6 +1356,8 @@ class TarjetasService:
                 page=page,
                 page_size=page_size
             )
+            for row in result.get("data") or []:
+                row["codigo_certificado_firma"] = mask_secret(row.get("codigo_certificado_firma"))
             return {
                 "status": "success",
                 **result
@@ -1376,6 +1395,13 @@ class TarjetasService:
             }
         except PipelineException:
             raise
+        except ValueError as ve:
+            raise PipelineException(
+                etapa="BRANDING_INSTITUCIONAL",
+                mensaje=str(ve),
+                cliente_id=client_id,
+                status_code=status.HTTP_400_BAD_REQUEST
+            )
         except Exception as e:
             print(f"[TarjetasService] Error al publicar versión institucional: {e}")
             raise PipelineException(

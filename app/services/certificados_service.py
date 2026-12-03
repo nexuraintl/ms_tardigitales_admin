@@ -227,6 +227,7 @@ class CertificadosService:
                 firma_res = await self.camercloud_service.firmar_pdf_desatendida(
                     pdf_bytes=raw_pdf_bytes,
                     n_certificado=n_cert,
+                    certificate_code=config_inst.get("codigo_certificado_firma"),
                 )
                 pdf_bytes = firma_res["pdf_bytes"]
                 signature_code = firma_res.get("signature_code")
