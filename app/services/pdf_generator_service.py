@@ -414,16 +414,8 @@ class PdfGeneratorService:
                 pass
 
         if not photo_bytes:
-            if tipo_tarjeta == "sociedades":
-                default_path = cls._get_asset_path("sociedad_logo_ejemplo.png")
-                if os.path.exists(default_path):
-                    with open(default_path, "rb") as f:
-                        photo_bytes = f.read()
-                else:
-                    photo_bytes = cls._generate_default_avatar_bytes()
-            else:
-                # Contadores sin fotografía: usar silueta neutra por defecto del componente de tarjeta
-                photo_bytes = cls._generate_default_avatar_bytes()
+            # Sin fotografía: usar silueta neutra por defecto (default-avatar.svg) tanto para contadores como sociedades
+            photo_bytes = cls._generate_default_avatar_bytes()
 
         if photo_bytes:
             bg_crop = None
