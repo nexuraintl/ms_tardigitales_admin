@@ -83,13 +83,14 @@ async def procesar_notificaciones_programadas(
     Endpoint invocado periódicamente por Google Cloud Scheduler para despachar
     notificaciones programadas vencidas respetando rango horario, max_diario y recurrencias.
     """
-    expected_secret = (os.getenv("SCHEDULER_SECRET") or "").strip()
+    from app.core.db_config import get_config_var
+    cid = client_id or DEFAULT_CLIENT_ID
+    expected_secret = (await get_config_var("SCHEDULER_SECRET", cid) or "").strip()
     if expected_secret and x_scheduler_secret != expected_secret:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Header X-Scheduler-Secret inválido o ausente.",
         )
-    cid = client_id or DEFAULT_CLIENT_ID
     return await service.procesar_notificaciones_programadas(cid)
 
 @router.get(
