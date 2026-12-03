@@ -39,11 +39,10 @@ async def get_config_var(
                 """
                 SELECT valor
                 FROM tn_tarjetavirtual_config
-                WHERE variable = %s AND activo = 1 AND client_id IN (%s, 0)
-                ORDER BY (client_id = %s) DESC
+                WHERE variable = %s AND activo = 1
                 LIMIT 1
                 """,
-                (variable, cid, cid),
+                (variable,),
             )
             row = await cursor.fetchone()
             if row and row[0] is not None:
