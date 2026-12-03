@@ -11,7 +11,6 @@ TOPIC_CONTADORES = "jcc_contadores"
 TOPIC_SOCIEDADES = "jcc_sociedades"
 
 _firebase_app = None
-_firebase_init_attempted = False
 
 
 def resolver_topic_audiencia(audiencia: Optional[str]) -> str:
@@ -35,16 +34,29 @@ def resolver_topics_por_tipo_tarjeta(tipo_tarjeta: Optional[str]) -> List[str]:
     return topics
 
 
-def _load_service_account_dict() -> Optional[Dict[str, Any]]:
-    raw_json = (os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON") or "").strip()
-    if raw_json:
-        try:
-            if raw_json.startswith("{"):
-                return json.loads(raw_json)
-            decoded = base64.b64decode(raw_json).decode("utf-8")
-            return json.loads(decoded)
-        except Exception as e:
-            logger.error("[FcmPushService] Error parseando FIREBASE_SERVICE_ACCOUNT_JSON: %s", e)
+def _parse_service_account_raw(raw_json: Optional[str]) -> Optional[Dict[str, Any]]:
+    raw = (raw_json or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.startswith("{"):
+            return json.loads(raw)
+        decoded = base64.b64decode(raw).decode("utf-8")
+        return json.loads(decoded)
+    except Exception as e:
+        logger.error("[FcmPushService] Error parseando FIREBASE_SERVICE_ACCOUNT_JSON: %s", e)
+        return None
+
+
+def _load_service_account_dict(service_account_raw: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if service_account_raw:
+        parsed = _parse_service_account_raw(service_account_raw)
+        if parsed:
+            return parsed
+
+    env_parsed = _parse_service_account_raw(os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON"))
+    if env_parsed:
+        return env_parsed
 
     sa_path = (
         os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
@@ -61,13 +73,10 @@ def _load_service_account_dict() -> Optional[Dict[str, Any]]:
     return None
 
 
-def _get_firebase_app():
-    global _firebase_app, _firebase_init_attempted
+def _get_firebase_app(service_account_raw: Optional[str] = None):
+    global _firebase_app
     if _firebase_app is not None:
         return _firebase_app
-    if _firebase_init_attempted:
-        return None
-    _firebase_init_attempted = True
 
     try:
         import firebase_admin
@@ -81,10 +90,10 @@ def _get_firebase_app():
             _firebase_app = firebase_admin.get_app()
             return _firebase_app
 
-        sa_dict = _load_service_account_dict()
+        sa_dict = _load_service_account_dict(service_account_raw)
         if not sa_dict:
             logger.warning(
-                "[FcmPushService] Sin credenciales Firebase (FIREBASE_SERVICE_ACCOUNT_JSON / FIREBASE_SERVICE_ACCOUNT_PATH)."
+                "[FcmPushService] Sin credenciales Firebase (tn_tarjetavirtual_config / FIREBASE_SERVICE_ACCOUNT_JSON)."
             )
             return None
 
@@ -106,6 +115,9 @@ class FcmPushService:
     - Masivas por audiencia (Todos / Contadores / Sociedades): Topics (`jcc_todos`, `jcc_contadores`, `jcc_sociedades`).
     - Puntuales (1 a 1): Token directo con detección de tokens no registrados (`UnregisteredError`).
     """
+
+    def ensure_initialized(self, service_account_raw: Optional[str] = None) -> bool:
+        return _get_firebase_app(service_account_raw) is not None
 
     def is_enabled(self) -> bool:
         return _get_firebase_app() is not None
