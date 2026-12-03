@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_configuracion_institucional` (
   `nombre_director` varchar(255) NOT NULL,
   `cargo_director` varchar(100) NOT NULL DEFAULT 'DIRECTOR GENERAL',
   `firma_director` longtext DEFAULT NULL,
+  `codigo_certificado_firma` text DEFAULT NULL,
   `version` int(10) unsigned NOT NULL DEFAULT 1,
   `publicado` tinyint(1) NOT NULL DEFAULT 1,
   `observacion` text DEFAULT NULL,

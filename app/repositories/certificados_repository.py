@@ -240,15 +240,17 @@ class CertificadosRepository:
         default_config = {
             "nombre_director": "SANDRA MILENA BARRIOS PULIDO",
             "cargo_director": "DIRECTOR GENERAL",
-            "firma_director": None
+            "firma_director": None,
+            "codigo_certificado_firma": None,
         }
         try:
             conn = await get_client_connection(client_id)
             try:
                 import aiomysql
+                from app.core.crypto import decrypt_secret
                 async with conn.cursor(aiomysql.DictCursor) as cur:
                     sql = """
-                        SELECT nombre_director, cargo_director, firma_director
+                        SELECT nombre_director, cargo_director, firma_director, codigo_certificado_firma
                         FROM tn_tarjetavirtual_configuracion_institucional
                         WHERE publicado = 1
                         ORDER BY version DESC
@@ -258,7 +260,7 @@ class CertificadosRepository:
                     row = await cur.fetchone()
                     if not row:
                         sql_fallback = """
-                            SELECT nombre_director, cargo_director, firma_director
+                            SELECT nombre_director, cargo_director, firma_director, codigo_certificado_firma
                             FROM tn_tarjetavirtual_configuracion_institucional
                             ORDER BY version DESC
                             LIMIT 1
@@ -270,7 +272,8 @@ class CertificadosRepository:
                         return {
                             "nombre_director": row.get("nombre_director") or default_config["nombre_director"],
                             "cargo_director": row.get("cargo_director") or default_config["cargo_director"],
-                            "firma_director": row.get("firma_director")
+                            "firma_director": row.get("firma_director"),
+                            "codigo_certificado_firma": decrypt_secret(row.get("codigo_certificado_firma")),
                         }
             finally:
                 conn.close()
