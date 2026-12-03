@@ -203,6 +203,7 @@ class CamercloudSignatureService:
         pdf_bytes: bytes,
         n_certificado: str,
         filename: Optional[str] = None,
+        certificate_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Firma digitalmente un documento PDF en modo desatendido (PAdES_B / RSA_SHA256 / ENVELOPED).
@@ -212,7 +213,8 @@ class CamercloudSignatureService:
             raise CamercloudError("El contenido PDF a firmar está vacío.")
 
         token = await self.obtener_token()
-        cert_code = await self.resolver_certificate_code(token)
+        custom_cert = (certificate_code or "").strip()
+        cert_code = custom_cert if custom_cert else await self.resolver_certificate_code(token)
 
         doc_name = filename or f"certificado-{n_certificado}.pdf"
         pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
