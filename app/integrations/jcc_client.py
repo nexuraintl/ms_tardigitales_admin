@@ -2,7 +2,7 @@ import os
 import time
 import logging
 import httpx
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from app.services.auditoria_service import AuditoriaService
 from app.repositories.tarjetas_repository import TarjetasRepository
 from app.constants import USE_PHP_VPN_BRIDGE, PREPROD_PHP_BRIDGE_URL, OFFICIAL_JCC_API_URL
@@ -410,6 +410,174 @@ class JccClient:
                 "es_error_conexion": True,
                 "data": None,
                 "error": f"Error de conexión con la API de la JCC (/consultasall/): {str(e)}"
+            }
+
+    async def consultar_estados_lote(
+        self,
+        documentos: List[str],
+        tipo_tarjeta: str = "contadores",
+        client_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        Consulta el estado real en lote mediante POST /consultas/ de la API JCC
+        (a través del puente PHP VPN si está activo).
+        - Para sociedades envía únicamente la raíz numérica del NIT (sin dígito de verificación).
+        - Payload esperado por JCC:
+          {"tipo": "contadores" | "sociedades", "documento": "[890212160, 63492487]"}
+        - Respuesta esperada de JCC (posicional 1 a 1):
+          {"resultado": [{"estado": "ACTIVO"}, {"estado": "FALLECIDO"}]}
+        """
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+
+        docs_validos: List[str] = []
+        docs_invalidos: List[str] = []
+        vistos = set()
+
+        for raw_doc in documentos:
+            limpio = self._limpiar_documento(str(raw_doc or ""), tipo_norm)
+            if not limpio or not limpio.isdigit():
+                docs_invalidos.append(str(raw_doc or ""))
+                continue
+            if limpio not in vistos:
+                vistos.add(limpio)
+                docs_validos.append(limpio)
+
+        if not docs_validos:
+            return {
+                "ok": True,
+                "es_error_conexion": False,
+                "estados": {},
+                "invalidos": docs_invalidos,
+                "error": None
+            }
+
+        url = f"{PROD_BASE_URL}/consultas/"
+        self.last_url = url
+        self.last_metodo = "POST"
+
+        payload = {
+            "tipo": tipo_norm,
+            "documento": "[" + ", ".join(docs_validos) + "]"
+        }
+
+        headers = {
+            "Authorization": f"Bearer {JCC_API_BEARER_TOKEN}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        }
+        if any(k in url for k in ("host.docker.internal", "localhost", "127.0.0.1")):
+            headers["Host"] = "local-jcc.nexura.com.co"
+
+        resolved_client_id = client_id or int(os.getenv("CLIENT_ID", "20001"))
+        start_time = time.perf_counter()
+
+        try:
+            async with httpx.AsyncClient(timeout=60.0, verify=False) as client:
+                response = await client.post(url, json=payload, headers=headers)
+
+            duracion_ms = int((time.perf_counter() - start_time) * 1000)
+
+            try:
+                cuerpo_audit = response.json() if response.status_code == 200 else {"http_status": response.status_code, "body": response.text}
+            except Exception:
+                cuerpo_audit = {"http_status": response.status_code, "raw": response.text}
+
+            try:
+                await self.auditoria.registrar(
+                    client_id=resolved_client_id,
+                    tipo_tarjeta=tipo_norm,
+                    tipo="consultas",
+                    metodo="POST",
+                    url=url,
+                    parametros_peticion=payload,
+                    cuerpo_respuesta=cuerpo_audit,
+                    duracion_ms=duracion_ms,
+                    codigo_http=response.status_code
+                )
+            except Exception as audit_err:
+                logger.error(f"[JccClient] Error al registrar auditoría API (consultas): {audit_err}")
+
+            if response.status_code != 200:
+                return {
+                    "ok": False,
+                    "es_error_conexion": response.status_code >= 500,
+                    "estados": {},
+                    "invalidos": docs_invalidos,
+                    "error": f"Error de comunicación HTTP {response.status_code} desde la API JCC (/consultas/)"
+                }
+
+            raw_data = response.json()
+            data = self._normalizar_respuesta(raw_data) if isinstance(raw_data, dict) else {}
+
+            if isinstance(data, dict) and data.get("error"):
+                return {
+                    "ok": False,
+                    "es_error_conexion": False,
+                    "estados": {},
+                    "invalidos": docs_invalidos,
+                    "error": f"Error reportado por API JCC (/consultas/): {data.get('error')}"
+                }
+
+            resultados = data.get("resultado") if isinstance(data, dict) else None
+            if not isinstance(resultados, list):
+                return {
+                    "ok": False,
+                    "es_error_conexion": False,
+                    "estados": {},
+                    "invalidos": docs_invalidos,
+                    "error": "Respuesta inválida de API JCC (/consultas/): falta el arreglo 'resultado'."
+                }
+
+            if len(resultados) != len(docs_validos):
+                return {
+                    "ok": False,
+                    "es_error_conexion": False,
+                    "estados": {},
+                    "invalidos": docs_invalidos,
+                    "error": f"Desalineación en respuesta de /consultas/: enviados {len(docs_validos)}, recibidos {len(resultados)}."
+                }
+
+            estados_map: Dict[str, str] = {}
+            for doc_key, item in zip(docs_validos, resultados):
+                if isinstance(item, dict):
+                    val = item.get("estado")
+                    estados_map[doc_key] = "" if val is None else str(val).strip()
+                else:
+                    estados_map[doc_key] = ""
+
+            return {
+                "ok": True,
+                "es_error_conexion": False,
+                "estados": estados_map,
+                "invalidos": docs_invalidos,
+                "error": None
+            }
+
+        except Exception as e:
+            duracion_ms = int((time.perf_counter() - start_time) * 1000)
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            try:
+                await self.auditoria.registrar(
+                    client_id=resolved_client_id,
+                    tipo_tarjeta=tipo_norm,
+                    tipo="consultas",
+                    metodo="POST",
+                    url=url,
+                    parametros_peticion=payload,
+                    cuerpo_respuesta={"error_conexion": err_detail},
+                    duracion_ms=duracion_ms,
+                    codigo_http=502
+                )
+            except Exception as audit_err:
+                logger.error(f"[JccClient] Error al registrar auditoría API (consultas) tras fallo de red: {audit_err}")
+
+            return {
+                "ok": False,
+                "es_error_conexion": True,
+                "estados": {},
+                "invalidos": docs_invalidos,
+                "error": f"Error de conexión con la API de la JCC (/consultas/): {err_detail}"
             }
 
     async def obtener_novedades(self, client_id: Optional[int] = None) -> Dict[str, Any]:

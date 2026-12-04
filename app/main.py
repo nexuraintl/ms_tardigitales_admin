@@ -88,6 +88,7 @@ admin_router = APIRouter(prefix="/tardigitales/admin")
 
 admin_router.include_router(tarjetas.router, prefix="/tarjetas", tags=["Admin - Tarjetas Digitales"])
 admin_router.include_router(colas.router, tags=["Admin - Colas y Procesos"])
+admin_router.include_router(colas.cron_router, tags=["Admin - Colas y Procesos"])
 admin_router.include_router(notificaciones.router, prefix="/notificaciones", tags=["Admin - Notificaciones"])
 admin_router.include_router(certificados.router, prefix="/certificados", tags=["Admin - Certificados"])
 

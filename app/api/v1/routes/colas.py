@@ -1,6 +1,9 @@
 import os
+import logging
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, Depends, Query, Path, Body, HTTPException
+from fastapi import APIRouter, Depends, Header, Query, Path, Body, HTTPException, status
+
+logger = logging.getLogger("colas_routes")
 
 from datetime import datetime, timedelta
 from app.repositories.tarjetas_repository import TarjetasRepository
@@ -14,6 +17,10 @@ router = APIRouter(
     prefix="/colas",
     tags=["Admin - Colas y Procesos"],
     dependencies=[Depends(get_auth_context)],
+)
+cron_router = APIRouter(
+    prefix="/colas",
+    tags=["Admin - Colas y Procesos"],
 )
 repo = TarjetasRepository()
 
@@ -304,23 +311,76 @@ async def get_sincronizacion_historial(
 # -----------------------------------------------------------------------------
 @router.post("/sincronizar-estados")
 async def sincronizar_estados_manual(
-    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    chunk_size: int = Query(100, ge=1, le=500, description="Cantidad de documentos por bloque a consultar en /consultas/")
 ):
     """
-    HU-JCC-015: Encola en segundo plano un lote de validación de estados para todas
-    las credenciales activas/emitidas contra MYJCC para detectar sanciones o novedades.
+    HU-JCC-015: Ejecuta la validación masiva de estados vía POST /consultas/ para todas
+    las credenciales Activas y Emitidas contra MYJCC, cancelando registros con estado
+    CANCELADO o FALLECIDO.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     try:
-        resumen = await scheduler_service.ejecutar_sincronizacion_estados(client_id=cid, origen="MANUAL")
+        resumen = await scheduler_service.ejecutar_sincronizacion_estados(
+            client_id=cid,
+            origen="MANUAL",
+            chunk_size=chunk_size
+        )
         return {
             "status": "success",
-            "message": f"Sincronización de estados encolada exitosamente. Se crearon {len(resumen['lotes_creados'])} lote(s) con {resumen['total_encolados']} tarjeta(s) para revisión.",
+            "message": (
+                f"Sincronización de estados finalizada: {resumen.get('total_consultados', 0)} tarjeta(s) consultadas "
+                f"en {resumen.get('chunks_ejecutados', 0)} bloque(s), {resumen.get('canceladas', 0)} cancelada(s)."
+            ),
             "data": resumen
         }
     except Exception as exc:
-        logger.error(f"[Colas] Error al encolar sincronización de estados: {exc}", exc_info=True)
+        logger.error(f"[Colas] Error al ejecutar sincronización de estados: {exc}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Fallo al encolar la sincronización de estados: {str(exc)}"
+            detail=f"Fallo al ejecutar la sincronización de estados: {str(exc)}"
+        )
+
+
+# -----------------------------------------------------------------------------
+# 8. Endpoint Cron (Cloud Scheduler) de Sincronización de Estados (HU-JCC-015)
+# -----------------------------------------------------------------------------
+@cron_router.post("/sincronizar-estados-cron")
+async def sincronizar_estados_cron(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    chunk_size: int = Query(100, ge=1, le=500, description="Cantidad de documentos por bloque a consultar en /consultas/"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Cron / Google Cloud Scheduler para sincronizar
+    en una sola ejecución (internamente por bloques) el estado real de todas las tarjetas
+    Activas y Emitidas contra POST /consultas/ de la API JCC.
+    """
+    from app.core.db_config import get_config_var
+    cid = client_id or DEFAULT_CLIENT_ID
+    expected_secret = (await get_config_var("SCHEDULER_SECRET", cid) or "").strip()
+    if expected_secret and x_scheduler_secret != expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Header X-Scheduler-Secret inválido o ausente.",
+        )
+    try:
+        resumen = await scheduler_service.ejecutar_sincronizacion_estados(
+            client_id=cid,
+            origen="CRON",
+            chunk_size=chunk_size
+        )
+        return {
+            "status": "success",
+            "message": (
+                f"Cron de sincronización de estados completado: {resumen.get('total_consultados', 0)} consultadas, "
+                f"{resumen.get('canceladas', 0)} cancelada(s)."
+            ),
+            "data": resumen
+        }
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron de sincronización de estados: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron de sincronización de estados: {str(exc)}"
         )

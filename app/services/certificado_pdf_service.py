@@ -79,6 +79,44 @@ class CertificadoPdfService:
             c.drawString(cur_x, y, w)
             cur_x += c.stringWidth(w, font_name, font_size) + space_per_gap
 
+    @staticmethod
+    def _parse_date_only(fecha_val: Any) -> Optional[date]:
+        """Parsea una fecha en formatos comunes y retorna date, o None si no es válida."""
+        if isinstance(fecha_val, datetime):
+            return fecha_val.date()
+        if isinstance(fecha_val, date):
+            return fecha_val
+
+        fecha_str = str(fecha_val or "").strip()
+        if not fecha_str:
+            return None
+
+        fecha_token = fecha_str.split("T")[0].split()[0]
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(fecha_token, fmt).date()
+            except Exception:
+                continue
+        return None
+
+    @classmethod
+    def _requiere_aviso_actualizacion(cls, fecha_actualizacion_val: Any) -> bool:
+        """
+        Retorna True si CON_FECHA_ACTUALIZACION tiene más de 1 año de antigüedad
+        respecto a la fecha actual (CON_FECHA_ACTUALIZACION < hoy - 1 año).
+        """
+        fecha_act = cls._parse_date_only(fecha_actualizacion_val)
+        if not fecha_act:
+            return False
+
+        hoy = date.today()
+        try:
+            limite_un_anio = hoy.replace(year=hoy.year - 1)
+        except ValueError:
+            limite_un_anio = hoy.replace(year=hoy.year - 1, day=28)
+
+        return fecha_act < limite_un_anio
+
     def _parse_fecha(self, fecha_val: Any) -> tuple[int, str, int]:
         """Parsea fecha y retorna (dia, mes_nombre, anio)."""
         if isinstance(fecha_val, (datetime, date)):
@@ -202,6 +240,16 @@ class CertificadoPdfService:
             []
         )
 
+        # Fecha de actualización de registro (solo contadores)
+        fecha_actualizacion_raw = (
+            detalles.get("CON_FECHA_ACTUALIZACION") or
+            cert_data.get("CON_FECHA_ACTUALIZACION") or
+            cert_data.get("updatedAt")
+        )
+        mostrar_aviso_actualizacion = (
+            is_contador and self._requiere_aviso_actualizacion(fecha_actualizacion_raw)
+        )
+
         # Fecha de expedición
         fecha_raw = (
             cert_data.get("fechaGeneracion") or
@@ -323,6 +371,7 @@ class CertificadoPdfService:
             self._draw_justified_line(c, ast_l1, x_left, x_right, 375.200, "Helvetica-Bold", 10)
             self._draw_justified_line(c, ast_l2, x_left, x_right, 363.950, "Helvetica-Bold", 10)
             self._draw_justified_line(c, ast_l3, x_left, x_right, 352.700, "Helvetica-Bold", 10)
+            y_ant_bottom = 352.700
         else:
             # En caso de registrar sanciones disciplinarias
             mapa_sanciones = {
@@ -359,7 +408,20 @@ class CertificadoPdfService:
 
             p_ant = Paragraph("<br/>".join(sanciones_textos), style_body)
             w_ant, h_ant = p_ant.wrap(width_body, 60)
-            p_ant.drawOn(c, x_left, 365.0 - h_ant)
+            y_ant_bottom = 365.0 - h_ant
+            p_ant.drawOn(c, x_left, y_ant_bottom)
+
+        # 7b. Aviso de incumplimiento de actualización de registro (> 1 año)
+        y_p3_top = 313.0
+        if mostrar_aviso_actualizacion:
+            p_aviso = Paragraph(
+                "EL CONTADOR PÚBLICO NO HA CUMPLIDO CON LA OBLIGACIÓN DE ACTUALIZAR EL REGISTRO",
+                style_body,
+            )
+            w_aviso, h_aviso = p_aviso.wrap(width_body, 40)
+            y_aviso_top = min(342.0, y_ant_bottom - 10.0)
+            p_aviso.drawOn(c, x_left, y_aviso_top - h_aviso)
+            y_p3_top = min(307.0, y_aviso_top - h_aviso - 10.0)
 
         # 8. Fecha y Vigencia
         p3_html = (
@@ -368,7 +430,7 @@ class CertificadoPdfService:
         )
         p3 = Paragraph(p3_html, style_body)
         w3, h3 = p3.wrap(width_body, 80)
-        p3.drawOn(c, x_left, 313.0 - h3)
+        p3.drawOn(c, x_left, y_p3_top - h3)
 
         # 9 y 10. Bloque Dinámico de Firma Oficial, Nombre y Cargo
         nombre_director = str(
@@ -411,14 +473,14 @@ class CertificadoPdfService:
             c.setFillColor(colors.black)
             c.drawCentredString(306.0, 214.905, cargo_director)
 
-        # 11. Validez Legal Digital y Mecanismo de Verificación (Columna izquierda, alineada con bloque QR)
+        # 11. Validez Legal Digital y Mecanismo de Verificación (Centrado en página, con margen seguro ante QR)
         qr_url = str(cert_data.get("qr_url") or "").strip()
         if not qr_url:
             token_verif = str(cert_data.get("token_verificacion") or "").strip()
             if token_verif:
                 qr_url = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verif}"
 
-        legal_center_x = 268.0 if qr_url else 306.0
+        legal_center_x = 306.0
         c.setFillColor(colors.black)
         c.setFont("Helvetica", 8.2)
         c.drawCentredString(legal_center_x, 177.0, "ESTE CERTIFICADO DIGITAL TIENE PLENA VALIDEZ DE CONFORMIDAD")
@@ -460,15 +522,15 @@ class CertificadoPdfService:
         qr_buf.seek(0)
         qr_reader = ImageReader(qr_buf)
 
-        box_x = 484.0
-        box_y = 73.0
-        box_w = 104.0
-        box_h = 114.0
+        box_x = 468.0
+        box_y = 64.0
+        box_w = 120.0
+        box_h = 132.0
         center_x = box_x + (box_w / 2.0)
 
         c.saveState()
         # Línea vertical divisoria a la izquierda del bloque QR
-        sep_x = box_x - 9.0
+        sep_x = box_x - 8.0
         c.setStrokeColor(colors.HexColor("#1E3A6D"))
         c.setLineWidth(0.85)
         c.line(sep_x, box_y + 2.0, sep_x, box_y + box_h - 2.0)
@@ -480,16 +542,16 @@ class CertificadoPdfService:
         c.roundRect(box_x, box_y, box_w, box_h, 6.0, stroke=1, fill=1)
 
         # Imagen QR grande y nítida centrada en la parte superior del recuadro
-        qr_size = 82.0
+        qr_size = 100.0
         qr_x = box_x + (box_w - qr_size) / 2.0
-        qr_y = box_y + 26.5
+        qr_y = box_y + 25.0
         c.drawImage(qr_reader, qr_x, qr_y, width=qr_size, height=qr_size, preserveAspectRatio=True, mask="auto")
 
         # Leyenda oficial debajo del QR
         c.setFillColor(colors.HexColor("#0B2554"))
-        c.setFont("Helvetica-Bold", 6.2)
-        c.drawCentredString(center_x, 89.0, "ESCANEE PARA VERIFICAR")
-        c.setFont("Helvetica", 6.1)
-        c.drawCentredString(center_x, 80.0, "EL CERTIFICADO")
+        c.setFont("Helvetica-Bold", 6.8)
+        c.drawCentredString(center_x, 79.0, "ESCANEE PARA VERIFICAR")
+        c.setFont("Helvetica", 6.6)
+        c.drawCentredString(center_x, 70.0, "EL CERTIFICADO")
         c.restoreState()
 
