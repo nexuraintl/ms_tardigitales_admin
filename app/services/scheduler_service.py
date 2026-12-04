@@ -17,6 +17,7 @@ class SchedulerService:
         self.repository = TarjetasRepository()
         self.engine = EmisionEngineService(self.repository, self.jcc_client)
         self.ejecutando_ahora: bool = False
+        self.sincronizando_estados_ahora: bool = False
         self.ultima_ejecucion: Optional[str] = None
         self.ultimo_resultado: Optional[Dict[str, Any]] = None
         self.proxima_ejecucion: Optional[str] = None
@@ -397,59 +398,206 @@ class SchedulerService:
     async def ejecutar_sincronizacion_estados(
         self,
         client_id: Optional[int] = None,
-        origen: str = "PROGRAMADO"
+        origen: str = "PROGRAMADO",
+        chunk_size: int = 100
     ) -> Dict[str, Any]:
         """
-        HU-JCC-015: Encola la sincronización y auditoría periódica de estados
-        para todas las credenciales Activas y Emitidas contra MYJCC.
+        HU-JCC-015: Sincroniza estados de todas las tarjetas Activas y Emitidas
+        (contadores y sociedades) en una sola ejecución mediante consultas en lote
+        (chunks) contra POST /consultas/ de la API JCC.
+
+        Regla de negocio:
+        - Si MYJCC reporta CANCELADO o FALLECIDO:
+          * estado (estado_tarjeta) -> 'Cancelada'
+          * estado_contador / estado_sociedad (estado_registro) -> 'Cancelada'
+          * Historial de estados -> registra cambio informativo indicando CANCELADO o FALLECIDO
+          * Dispositivos asociados -> inactivos
         """
         cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
-        logger.info(f"[SchedulerService] Iniciando barrido de sincronización de estados (origen={origen}, client_id={cid})...")
+        lote_tamano = max(1, min(int(chunk_size or 100), 500))
 
-        resumen = {
-            "fecha_ejecucion": datetime.now().isoformat(),
+        if self.sincronizando_estados_ahora:
+            return {
+                "fecha_ejecucion": datetime.now(COLOMBIA_TZ).isoformat(),
+                "origen": origen,
+                "estado": "EN_EJECUCION",
+                "mensaje": "Ya existe una sincronización de estados en curso."
+            }
+
+        self.sincronizando_estados_ahora = True
+        start_time = time.perf_counter()
+        fecha_inicio = datetime.now()
+
+        logger.info(
+            f"[SchedulerService] Iniciando sincronización masiva de estados vía /consultas/ "
+            f"(origen={origen}, client_id={cid}, chunk_size={lote_tamano})..."
+        )
+
+        resumen: Dict[str, Any] = {
+            "fecha_ejecucion": fecha_inicio.isoformat(),
             "origen": origen,
-            "contadores_encolados": 0,
-            "sociedades_encoladas": 0,
-            "total_encolados": 0,
-            "lotes_creados": []
+            "chunk_size": lote_tamano,
+            "contadores_consultados": 0,
+            "sociedades_consultadas": 0,
+            "total_consultados": 0,
+            "chunks_ejecutados": 0,
+            "canceladas": 0,
+            "canceladas_contadores": 0,
+            "canceladas_sociedades": 0,
+            "canceladas_por_cancelado": 0,
+            "canceladas_por_fallecido": 0,
+            "sin_cambio": 0,
+            "no_encontrados_false": 0,
+            "documentos_invalidos": 0,
+            "errores": 0,
+            "errores_detalle": [],
+            "actualizaciones": []
         }
 
-        # 1. Contadores activos/emitidos
-        contadores = await self.repository.get_active_or_emitted_tarjetas("contadores", cid)
-        docs_contadores = [str(c["documento_o_nit"]).strip() for c in contadores if c.get("documento_o_nit")]
-        if docs_contadores:
-            lote_id_c = await self.repository.create_emision_lote(
-                client_id=cid,
-                tipo_tarjeta="contadores",
-                tipo_tramite="sincronizacion_estados",
-                total_registros=len(docs_contadores),
-                archivo_nombre=f"SYNC_ESTADOS_CONTADORES_{origen.upper()}",
-                creado_por=f"Sistema ({origen})"
-            )
-            await self.repository.insert_emision_lote_items(lote_id=lote_id_c, documentos=docs_contadores, client_id=cid)
-            resumen["contadores_encolados"] = len(docs_contadores)
-            resumen["lotes_creados"].append({"lote_id": lote_id_c, "tipo": "contadores", "total": len(docs_contadores)})
+        try:
+            for tipo_tarjeta in ("contadores", "sociedades"):
+                tarjetas = await self.repository.get_active_or_emitted_tarjetas(tipo_tarjeta, cid)
+                if not tarjetas:
+                    continue
 
-        # 2. Sociedades activas/emitidas
-        sociedades = await self.repository.get_active_or_emitted_tarjetas("sociedades", cid)
-        nits_sociedades = [str(s["documento_o_nit"]).strip() for s in sociedades if s.get("documento_o_nit")]
-        if nits_sociedades:
-            lote_id_s = await self.repository.create_emision_lote(
-                client_id=cid,
-                tipo_tarjeta="sociedades",
-                tipo_tramite="sincronizacion_estados",
-                total_registros=len(nits_sociedades),
-                archivo_nombre=f"SYNC_ESTADOS_SOCIEDADES_{origen.upper()}",
-                creado_por=f"Sistema ({origen})"
-            )
-            await self.repository.insert_emision_lote_items(lote_id=lote_id_s, documentos=nits_sociedades, client_id=cid)
-            resumen["sociedades_encoladas"] = len(nits_sociedades)
-            resumen["lotes_creados"].append({"lote_id": lote_id_s, "tipo": "sociedades", "total": len(nits_sociedades)})
+                tarjetas_por_doc: Dict[str, list] = {}
+                docs_unicos: list = []
 
-        resumen["total_encolados"] = resumen["contadores_encolados"] + resumen["sociedades_encoladas"]
-        logger.info(f"[SchedulerService] Sincronización de estados encolada: {resumen['total_encolados']} registros en total.")
-        return resumen
+                for card in tarjetas:
+                    raw_doc = str(card.get("documento_o_nit") or "").strip()
+                    doc_limpio = self.jcc_client._limpiar_documento(raw_doc, tipo_tarjeta)
+                    if not doc_limpio or not doc_limpio.isdigit():
+                        resumen["documentos_invalidos"] += 1
+                        continue
+                    if doc_limpio not in tarjetas_por_doc:
+                        tarjetas_por_doc[doc_limpio] = []
+                        docs_unicos.append(doc_limpio)
+                    tarjetas_por_doc[doc_limpio].append(card)
+
+                if tipo_tarjeta == "contadores":
+                    resumen["contadores_consultados"] = len(tarjetas)
+                else:
+                    resumen["sociedades_consultadas"] = len(tarjetas)
+
+                # Ejecutar todos los chunks secuencialmente dentro de esta única llamada del cron
+                for idx in range(0, len(docs_unicos), lote_tamano):
+                    chunk_docs = docs_unicos[idx:idx + lote_tamano]
+                    resumen["chunks_ejecutados"] += 1
+
+                    resp = await self.jcc_client.consultar_estados_lote(
+                        documentos=chunk_docs,
+                        tipo_tarjeta=tipo_tarjeta,
+                        client_id=cid
+                    )
+
+                    if not resp.get("ok"):
+                        err_msg = resp.get("error") or f"Error consultando bloque {resumen['chunks_ejecutados']} ({tipo_tarjeta})"
+                        logger.error(f"[SchedulerService] {err_msg}")
+                        resumen["errores"] += 1
+                        resumen["errores_detalle"].append(f"{tipo_tarjeta} [chunk {idx // lote_tamano + 1}]: {err_msg}")
+                        continue
+
+                    estados_map = resp.get("estados") or {}
+                    for doc_key, estado_raw in estados_map.items():
+                        estado_norm = str(estado_raw or "").strip().upper()
+                        cards_match = tarjetas_por_doc.get(doc_key, [])
+
+                        if not estado_norm or estado_norm == "FALSE":
+                            resumen["no_encontrados_false"] += len(cards_match)
+                            continue
+
+                        es_fallecido = "FALLECIDO" in estado_norm
+                        es_cancelado = "CANCELADO" in estado_norm
+
+                        if es_cancelado or es_fallecido:
+                            motivo_jcc = "FALLECIDO" if es_fallecido else "CANCELADO"
+                            for card in cards_match:
+                                try:
+                                    await self.repository.actualizar_estado_por_novedad_jcc(
+                                        tarjeta_id=card["id"],
+                                        tipo_tarjeta=tipo_tarjeta,
+                                        nuevo_estado="Cancelada",
+                                        novedad_jcc=motivo_jcc,
+                                        resolucion=None,
+                                        client_id=cid,
+                                        nuevo_estado_registro="Cancelada"
+                                    )
+                                    resumen["canceladas"] += 1
+                                    if tipo_tarjeta == "contadores":
+                                        resumen["canceladas_contadores"] += 1
+                                    else:
+                                        resumen["canceladas_sociedades"] += 1
+                                    if es_fallecido:
+                                        resumen["canceladas_por_fallecido"] += 1
+                                    else:
+                                        resumen["canceladas_por_cancelado"] += 1
+
+                                    resumen["actualizaciones"].append({
+                                        "tarjeta_id": card["id"],
+                                        "tipo_tarjeta": tipo_tarjeta,
+                                        "documento": doc_key,
+                                        "estado_anterior": card.get("estado"),
+                                        "estado_nuevo": "Cancelada",
+                                        "motivo_jcc": motivo_jcc
+                                    })
+                                except Exception as upd_err:
+                                    logger.error(
+                                        f"[SchedulerService] Error actualizando tarjeta #{card['id']} ({tipo_tarjeta}): {upd_err}",
+                                        exc_info=True
+                                    )
+                                    resumen["errores"] += 1
+                                    resumen["errores_detalle"].append(
+                                        f"Error actualizando {tipo_tarjeta} #{card['id']} ({doc_key}): {upd_err}"
+                                    )
+                        else:
+                            resumen["sin_cambio"] += len(cards_match)
+
+            resumen["total_consultados"] = resumen["contadores_consultados"] + resumen["sociedades_consultadas"]
+            duracion_ms = int((time.perf_counter() - start_time) * 1000)
+            fecha_fin = datetime.now()
+
+            if resumen["errores"] > 0 and resumen["canceladas"] > 0:
+                estado_sync = "PARCIAL"
+            elif resumen["errores"] > 0:
+                estado_sync = "FALLIDO"
+            elif resumen["canceladas"] > 0:
+                estado_sync = "EXITOSO"
+            else:
+                estado_sync = "SIN_NOVEDAD"
+
+            resumen["duracion_ms"] = duracion_ms
+            resumen["estado"] = estado_sync
+
+            detalle_log = (
+                f"Sync estados /consultas/: {resumen['total_consultados']} consultadas "
+                f"({resumen['chunks_ejecutados']} bloques), {resumen['canceladas']} canceladas "
+                f"(CANCELADO={resumen['canceladas_por_cancelado']}, FALLECIDO={resumen['canceladas_por_fallecido']}), "
+                f"{resumen['sin_cambio']} sin cambio, {resumen['no_encontrados_false']} sin registro (false)."
+            )
+            if resumen["errores_detalle"]:
+                detalle_log += " Errores: " + " | ".join(resumen["errores_detalle"][:5])
+
+            try:
+                await self.repository.create_sincronizacion_log({
+                    "origen": f"ESTADOS_{origen.upper()}",
+                    "fecha_inicio": fecha_inicio,
+                    "fecha_fin": fecha_fin,
+                    "duracion_ms": duracion_ms,
+                    "estado": estado_sync,
+                    "total_encolados": resumen["total_consultados"],
+                    "contadores_encolados": resumen["contadores_consultados"],
+                    "sociedades_encoladas": resumen["sociedades_consultadas"],
+                    "errores_count": resumen["errores"],
+                    "detalle": detalle_log
+                }, client_id=cid)
+            except Exception as log_err:
+                logger.error(f"[SchedulerService] Error guardando log de sincronización de estados: {log_err}")
+
+            logger.info(f"[SchedulerService] {detalle_log} ({duracion_ms}ms)")
+            return resumen
+
+        finally:
+            self.sincronizando_estados_ahora = False
 
 # Instancia singleton para acceso y telemetría global
 scheduler_service = SchedulerService()
