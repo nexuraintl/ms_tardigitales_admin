@@ -3196,23 +3196,25 @@ class TarjetasRepository:
         nuevo_estado: str,
         novedad_jcc: str,
         resolucion: Optional[str] = None,
-        client_id: Optional[int] = None
+        client_id: Optional[int] = None,
+        nuevo_estado_registro: Optional[str] = None
     ) -> bool:
         tabla = "tn_tarjetavirtual_sociedades" if tipo_tarjeta == "sociedades" else "tn_tarjetavirtual_contadores"
+        estado_registro_final = nuevo_estado_registro or nuevo_estado
         conn = await get_client_connection(client_id)
         try:
             async with conn.cursor() as cursor:
                 if tipo_tarjeta == "sociedades":
                     await cursor.execute(
-                        f"UPDATE {tabla} SET estado = %s, updated_at = NOW() WHERE id = %s",
-                        (nuevo_estado, tarjeta_id)
+                        f"UPDATE {tabla} SET estado = %s, estado_sociedad = %s, updated_at = NOW() WHERE id = %s",
+                        (nuevo_estado, estado_registro_final, tarjeta_id)
                     )
                 else:
                     await cursor.execute(
-                        f"UPDATE {tabla} SET estado = %s, fecha_estado = NOW() WHERE id = %s",
-                        (nuevo_estado, tarjeta_id)
+                        f"UPDATE {tabla} SET estado = %s, estado_contador = %s, fecha_estado = NOW() WHERE id = %s",
+                        (nuevo_estado, estado_registro_final, tarjeta_id)
                     )
-                desc = f"Novedad detectada en MYJCC: {novedad_jcc}"
+                desc = f"{nuevo_estado} por cambio de estado de registro en MYJCC a {novedad_jcc}"
                 if resolucion:
                     desc += f" (Resolución: {resolucion})"
                 await cursor.execute(
