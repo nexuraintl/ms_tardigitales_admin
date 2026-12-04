@@ -21,6 +21,11 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT, TA_CENTER, TA_RIGHT
 
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+WP_NS = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+PIC_NS = "{http://schemas.openxmlformats.org/drawingml/2006/picture}"
+V_NS = "{urn:schemas-microsoft-com:vml}"
 
 KEYWORDS_CONTADORES: List[Tuple[str, str]] = [
     ("TARJETA_PROFESIONAL", "Tarjeta profesional"),
@@ -307,6 +312,157 @@ class ConstanciaActivacionPdfService:
         pattern = re.compile(r"\{\s*([A-Za-z0-9_ÁÉÍÓÚÑáéíóúñ]+)\s*\}")
         return pattern.sub(lambda m: mapa.get(m.group(1).strip(), ""), texto)
 
+    @staticmethod
+    def _extraer_imagenes_header_docx(
+        zf: zipfile.ZipFile,
+    ) -> Tuple[Optional[ImageReader], Optional[ImageReader]]:
+        """
+        Extrae (logo_img, wm_img) inspeccionando los encabezados OOXML (word/header*.xml)
+        y sus relaciones (.rels) en lugar de asumir nombres fijos como image1/image2,
+        ya que Microsoft Word renumera word/media/imageN.* según el orden de aparición al guardar.
+        """
+        logo_path: Optional[str] = None
+        wm_path: Optional[str] = None
+        names_set = set(zf.namelist())
+        names_lower_map = {n.lower(): n for n in names_set}
+
+        def resolve_media_path(target: str) -> Optional[str]:
+            if not target:
+                return None
+            clean = target.replace("\\", "/").lstrip("/")
+            if not clean.startswith("word/"):
+                clean = f"word/{clean.lstrip('./')}"
+            clean = os.path.normpath(clean).replace("\\", "/")
+            if clean in names_set:
+                return clean
+            return names_lower_map.get(clean.lower())
+
+        def load_rels(rels_path: str) -> Dict[str, str]:
+            rels_map: Dict[str, str] = {}
+            actual = rels_path if rels_path in names_set else names_lower_map.get(rels_path.lower())
+            if not actual:
+                return rels_map
+            try:
+                rels_tree = ET.fromstring(zf.read(actual))
+                for rel in rels_tree:
+                    rid = rel.get("Id")
+                    target = rel.get("Target")
+                    if rid and target:
+                        resolved = resolve_media_path(target)
+                        if resolved:
+                            rels_map[rid] = resolved
+            except Exception:
+                pass
+            return rels_map
+
+        header_xmls = sorted(
+            n for n in names_set if re.match(r"^word/header\d*\.xml$", n, re.IGNORECASE)
+        )
+
+        for hdr_name in header_xmls:
+            base = os.path.basename(hdr_name)
+            rels_map = load_rels(f"word/_rels/{base}.rels")
+            if not rels_map:
+                continue
+            try:
+                hdr_tree = ET.fromstring(zf.read(hdr_name))
+            except Exception:
+                continue
+
+            # 1. DrawingML (<w:drawing>)
+            for drawing in hdr_tree.iter(f"{W_NS}drawing"):
+                blip = drawing.find(f".//{A_NS}blip")
+                if blip is None:
+                    continue
+                rid = blip.get(f"{R_NS}embed") or blip.get(f"{R_NS}link")
+                media_path = rels_map.get(rid or "")
+                if not media_path:
+                    continue
+
+                anchor = drawing.find(f"{WP_NS}anchor")
+                is_behind = anchor is not None and str(anchor.get("behindDoc", "0")).lower() in ("1", "true")
+
+                doc_pr = drawing.find(f".//{WP_NS}docPr")
+                cnv_pr = drawing.find(f".//{PIC_NS}cNvPr")
+                meta_name = " ".join(
+                    filter(
+                        None,
+                        [
+                            (doc_pr.get("name") if doc_pr is not None else None),
+                            (doc_pr.get("descr") if doc_pr is not None else None),
+                            (cnv_pr.get("name") if cnv_pr is not None else None),
+                        ],
+                    )
+                ).lower()
+
+                is_wm_hint = any(tok in meta_name for tok in ("watermark", "marca", "fondo", "wm"))
+                is_logo_hint = "logo" in meta_name
+
+                if is_behind or is_wm_hint:
+                    if wm_path is None:
+                        wm_path = media_path
+                elif is_logo_hint or drawing.find(f"{WP_NS}inline") is not None or anchor is not None:
+                    if logo_path is None:
+                        logo_path = media_path
+
+            # 2. VML (<v:imagedata>) usado por la herramienta nativa de Marca de agua de Word
+            if wm_path is None:
+                for img_data in hdr_tree.iter(f"{V_NS}imagedata"):
+                    rid = img_data.get(f"{R_NS}id")
+                    media_path = rels_map.get(rid or "")
+                    if media_path:
+                        wm_path = media_path
+                        break
+
+        def to_reader(path: Optional[str]) -> Optional[ImageReader]:
+            if not path:
+                return None
+            try:
+                return ImageReader(io.BytesIO(zf.read(path)))
+            except Exception:
+                return None
+
+        logo_img = to_reader(logo_path)
+        wm_img = to_reader(wm_path)
+
+        # Fallback por nombre explícito o relación de aspecto si alguna imagen no se resolvió vía XML
+        if logo_img is None or wm_img is None:
+            assigned = {p for p in (logo_path, wm_path) if p}
+            for name in sorted(names_set):
+                low = name.lower()
+                if not low.startswith("word/media/") or name in assigned:
+                    continue
+                if logo_img is None and "logo" in low:
+                    logo_img = to_reader(name)
+                    if logo_img is not None:
+                        assigned.add(name)
+                        continue
+                if wm_img is None and ("watermark" in low or "wm" in low or "marca" in low):
+                    wm_img = to_reader(name)
+                    if wm_img is not None:
+                        assigned.add(name)
+                        continue
+
+            for name in sorted(names_set):
+                low = name.lower()
+                if not low.startswith("word/media/") or name in assigned:
+                    continue
+                reader = to_reader(name)
+                if reader is None:
+                    continue
+                try:
+                    iw, ih = reader.getSize()
+                except Exception:
+                    continue
+                if iw > ih * 1.3 and logo_img is None:
+                    logo_img = reader
+                    assigned.add(name)
+                elif ih >= iw and wm_img is None:
+                    wm_img = reader
+                    assigned.add(name)
+
+        return logo_img, wm_img
+
     def generar_pdf_desde_docx(self, docx_bytes: Optional[bytes], datos: Dict[str, Any]) -> bytes:
         """
         Si existe plantilla Word (.docx) activa (docx_bytes), reemplaza todas las palabras clave
@@ -322,20 +478,7 @@ class ConstanciaActivacionPdfService:
 
             with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
                 doc_xml = zf.read("word/document.xml")
-                logo_img = None
-                wm_img = None
-                for name in zf.namelist():
-                    low = name.lower()
-                    if low.startswith("word/media/") and ("logo" in low or "image1" in low):
-                        try:
-                            logo_img = ImageReader(io.BytesIO(zf.read(name)))
-                        except Exception:
-                            pass
-                    elif low.startswith("word/media/") and ("watermark" in low or "wm" in low or "image2" in low):
-                        try:
-                            wm_img = ImageReader(io.BytesIO(zf.read(name)))
-                        except Exception:
-                            pass
+                logo_img, wm_img = self._extraer_imagenes_header_docx(zf)
 
             tree = ET.fromstring(doc_xml)
             body = tree.find(f"{W_NS}body")
@@ -356,21 +499,21 @@ class ConstanciaActivacionPdfService:
                     clip = c.beginPath()
                     clip.rect(x_left, 60, width_body, h_page - 120)
                     c.clipPath(clip, stroke=0, fill=0)
-                    c.drawImage(wm_img, x_left + 15, 120, width=440.0, height=560.0, mask="auto")
+                    c.drawImage(wm_img, x_left + 15, 120, width=440.0, height=560.0, mask="auto", preserveAspectRatio=True, anchor="c")
                     c.restoreState()
                 elif os.path.exists(self.watermark_path):
                     c.saveState()
                     clip = c.beginPath()
                     clip.rect(x_left, 60, width_body, h_page - 120)
                     c.clipPath(clip, stroke=0, fill=0)
-                    c.drawImage(self.watermark_path, x_left + 15, 120, width=440.0, height=560.0, mask="auto")
+                    c.drawImage(self.watermark_path, x_left + 15, 120, width=440.0, height=560.0, mask="auto", preserveAspectRatio=True, anchor="c")
                     c.restoreState()
 
                 # Logo superior
                 if logo_img is not None:
-                    c.drawImage(logo_img, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto")
+                    c.drawImage(logo_img, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto", preserveAspectRatio=True, anchor="ne")
                 elif os.path.exists(self.logo_path):
-                    c.drawImage(self.logo_path, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto")
+                    c.drawImage(self.logo_path, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto", preserveAspectRatio=True, anchor="ne")
 
                 # Pie de página institucional
                 y_footer = 42.0
@@ -451,7 +594,8 @@ class ConstanciaActivacionPdfService:
         max_font_sz = 10.0
         for r in p_elem.findall(f"{W_NS}r"):
             rPr = r.find(f"{W_NS}rPr")
-            is_bold = rPr is not None and rPr.find(f"{W_NS}b") is not None
+            b_el = rPr.find(f"{W_NS}b") if rPr is not None else None
+            is_bold = b_el is not None and str(b_el.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
             sz_pt = 10.0
             if rPr is not None:
                 sz_el = rPr.find(f"{W_NS}sz")
@@ -587,7 +731,8 @@ class ConstanciaActivacionPdfService:
                     for p in tc.findall(f"{W_NS}p")
                 ).strip()
                 text_cell = self._reemplazar_placeholders(raw_cell, mapa)
-                is_bold = tc.find(f".//{W_NS}b") is not None
+                b_cell = tc.find(f".//{W_NS}b")
+                is_bold = b_cell is not None and str(b_cell.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
                 c.setFillColor(colors.HexColor("#0f172a"))
                 c.setFont("Helvetica-Bold" if is_bold else "Helvetica", 9.5)
                 c.drawString(x_left + idx * col_w + 4.0, y, text_cell[:75])
