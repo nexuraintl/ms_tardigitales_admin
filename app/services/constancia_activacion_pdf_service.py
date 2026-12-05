@@ -313,161 +313,390 @@ class ConstanciaActivacionPdfService:
         return pattern.sub(lambda m: mapa.get(m.group(1).strip(), ""), texto)
 
     @staticmethod
-    def _extraer_imagenes_header_docx(
-        zf: zipfile.ZipFile,
-    ) -> Tuple[Optional[ImageReader], Optional[ImageReader]]:
-        """
-        Extrae (logo_img, wm_img) inspeccionando los encabezados OOXML (word/header*.xml)
-        y sus relaciones (.rels) en lugar de asumir nombres fijos como image1/image2,
-        ya que Microsoft Word renumera word/media/imageN.* según el orden de aparición al guardar.
-        """
-        logo_path: Optional[str] = None
-        wm_path: Optional[str] = None
+    def _load_part_rels(zf: zipfile.ZipFile, part_path: str) -> Dict[str, str]:
+        """Carga el mapa {rId: ruta_en_zip} del archivo .rels asociado a una parte OOXML."""
         names_set = set(zf.namelist())
         names_lower_map = {n.lower(): n for n in names_set}
+        part_dir = os.path.dirname(part_path).replace("\\", "/")
+        part_base = os.path.basename(part_path)
+        rels_path = f"{part_dir}/_rels/{part_base}.rels" if part_dir else f"_rels/{part_base}.rels"
+        actual_rels = rels_path if rels_path in names_set else names_lower_map.get(rels_path.lower())
+        rels_map: Dict[str, str] = {}
+        if not actual_rels:
+            return rels_map
+        try:
+            rels_tree = ET.fromstring(zf.read(actual_rels))
+            for rel in rels_tree:
+                rid = rel.get("Id")
+                target = rel.get("Target")
+                if not rid or not target or target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                clean = target.replace("\\", "/")
+                if clean.startswith("/"):
+                    resolved = clean.lstrip("/")
+                else:
+                    resolved = os.path.normpath(f"{part_dir}/{clean}" if part_dir else clean).replace("\\", "/")
+                if resolved in names_set:
+                    rels_map[rid] = resolved
+                elif resolved.lower() in names_lower_map:
+                    rels_map[rid] = names_lower_map[resolved.lower()]
+        except Exception:
+            pass
+        return rels_map
 
-        def resolve_media_path(target: str) -> Optional[str]:
-            if not target:
-                return None
-            clean = target.replace("\\", "/").lstrip("/")
-            if not clean.startswith("word/"):
-                clean = f"word/{clean.lstrip('./')}"
-            clean = os.path.normpath(clean).replace("\\", "/")
-            if clean in names_set:
-                return clean
-            return names_lower_map.get(clean.lower())
+    @staticmethod
+    def _parse_color_hex(rPr: Optional[ET.Element], default: str = "#0f172a") -> str:
+        if rPr is None:
+            return default
+        col = rPr.find(f"{W_NS}color")
+        if col is None:
+            return default
+        val = str(col.get(f"{W_NS}val") or "").strip().lstrip("#")
+        if len(val) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in val):
+            return f"#{val}"
+        return default
 
-        def load_rels(rels_path: str) -> Dict[str, str]:
-            rels_map: Dict[str, str] = {}
-            actual = rels_path if rels_path in names_set else names_lower_map.get(rels_path.lower())
-            if not actual:
-                return rels_map
+    @staticmethod
+    def _resolve_pdf_font(font_name: str, is_bold: bool, is_italic: bool) -> str:
+        low = (font_name or "").lower()
+        if any(k in low for k in ("times", "georgia", "cambria", "garamond", "serif")):
+            if is_bold and is_italic:
+                return "Times-BoldItalic"
+            if is_bold:
+                return "Times-Bold"
+            if is_italic:
+                return "Times-Italic"
+            return "Times-Roman"
+        if any(k in low for k in ("courier", "consolas", "mono")):
+            if is_bold and is_italic:
+                return "Courier-BoldOblique"
+            if is_bold:
+                return "Courier-Bold"
+            if is_italic:
+                return "Courier-Oblique"
+            return "Courier"
+        if is_bold and is_italic:
+            return "Helvetica-BoldOblique"
+        if is_bold:
+            return "Helvetica-Bold"
+        if is_italic:
+            return "Helvetica-Oblique"
+        return "Helvetica"
+
+    @classmethod
+    def _extract_run_style(cls, rPr: Optional[ET.Element], default_sz: float = 10.0) -> Dict[str, Any]:
+        is_bold = False
+        is_italic = False
+        is_underline = False
+        sz_pt = default_sz
+        font_name = "Helvetica"
+        color_hex = "#0f172a"
+
+        if rPr is not None:
+            b_el = rPr.find(f"{W_NS}b")
+            is_bold = b_el is not None and str(b_el.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
+            i_el = rPr.find(f"{W_NS}i")
+            is_italic = i_el is not None and str(i_el.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
+            u_el = rPr.find(f"{W_NS}u")
+            is_underline = u_el is not None and str(u_el.get(f"{W_NS}val", "single")).lower() != "none"
+            sz_el = rPr.find(f"{W_NS}sz")
+            if sz_el is not None and sz_el.get(f"{W_NS}val"):
+                try:
+                    sz_pt = float(sz_el.get(f"{W_NS}val", str(default_sz * 2))) / 2.0
+                except Exception:
+                    pass
+            rfonts = rPr.find(f"{W_NS}rFonts")
+            if rfonts is not None:
+                font_name = rfonts.get(f"{W_NS}ascii") or rfonts.get(f"{W_NS}hAnsi") or font_name
+            color_hex = cls._parse_color_hex(rPr, "#0f172a")
+
+        return {
+            "bold": is_bold,
+            "italic": is_italic,
+            "underline": is_underline,
+            "size": sz_pt,
+            "font_family": font_name,
+            "pdf_font": cls._resolve_pdf_font(font_name, is_bold, is_italic),
+            "color": color_hex,
+        }
+
+    @classmethod
+    def _runs_to_html(cls, runs: List[Tuple[str, Dict[str, Any]]], mapa: Dict[str, str]) -> str:
+        """
+        Convierte una lista de (texto, estilo) en HTML seguro para ReportLab Paragraph,
+        reemplazando {PALABRA_CLAVE} incluso si Word dividió el placeholder en varios runs.
+        """
+        if not runs:
+            return ""
+
+        texts = [t for t, _ in runs]
+        full_text = "".join(texts)
+        if "{" in full_text:
+            pattern = re.compile(r"\{\s*([A-Za-z0-9_ÁÉÍÓÚÑáéíóúñ]+)\s*\}")
+            matches = list(pattern.finditer(full_text))
+            if matches:
+                spans: List[Tuple[int, int, int]] = []
+                pos = 0
+                for idx, txt in enumerate(texts):
+                    spans.append((pos, pos + len(txt), idx))
+                    pos += len(txt)
+                for m in reversed(matches):
+                    m_start, m_end = m.start(), m.end()
+                    val = mapa.get(m.group(1).strip(), "")
+                    ov = [(s, e, i) for s, e, i in spans if e > m_start and s < m_end]
+                    if not ov:
+                        continue
+                    fs, _, fi = ov[0]
+                    ls, _, li = ov[-1]
+                    if fi == li:
+                        cur = texts[fi]
+                        texts[fi] = cur[: m_start - fs] + val + cur[m_end - fs :]
+                    else:
+                        texts[fi] = texts[fi][: m_start - fs] + val
+                        for _, _, mi in ov[1:-1]:
+                            texts[mi] = ""
+                        texts[li] = texts[li][m_end - ls :]
+
+        parts: List[str] = []
+        for txt, st in zip(texts, [s for _, s in runs]):
+            if not txt:
+                continue
+            esc = xml_escape(txt).replace("\n", "<br/>")
+            font_tag = f'<font name="{st["pdf_font"]}" size="{st["size"]:.1f}" color="{st["color"]}">'
+            inner = f"<u>{esc}</u>" if st["underline"] else esc
+            parts.append(f"{font_tag}{inner}</font>")
+        return "".join(parts)
+
+    @staticmethod
+    def _extract_drawing_image(
+        drawing: ET.Element,
+        zf: zipfile.ZipFile,
+        rels_map: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """Extrae imagen, tamaño real (en pt) y posicionamiento desde un elemento <w:drawing>."""
+        blip = drawing.find(f".//{A_NS}blip")
+        if blip is None:
+            return None
+        rid = blip.get(f"{R_NS}embed") or blip.get(f"{R_NS}link")
+        media_path = rels_map.get(rid or "")
+        if not media_path:
+            return None
+        try:
+            reader = ImageReader(io.BytesIO(zf.read(media_path)))
+            iw_px, ih_px = reader.getSize()
+        except Exception:
+            return None
+
+        EMU_PER_PT = 12700.0
+        anchor = drawing.find(f"{WP_NS}anchor")
+        inline = drawing.find(f"{WP_NS}inline")
+        container = anchor if anchor is not None else inline
+
+        w_pt = float(iw_px) * 0.75
+        h_pt = float(ih_px) * 0.75
+        if container is not None:
+            ext = container.find(f"{WP_NS}extent")
+            if ext is not None:
+                try:
+                    cx = float(ext.get("cx") or 0)
+                    cy = float(ext.get("cy") or 0)
+                    if cx > 0 and cy > 0:
+                        w_pt = cx / EMU_PER_PT
+                        h_pt = cy / EMU_PER_PT
+                except Exception:
+                    pass
+
+        is_behind = anchor is not None and str(anchor.get("behindDoc", "0")).lower() in ("1", "true")
+        pos_h_align = None
+        pos_v_align = None
+        pos_h_off = None
+        pos_v_off = None
+        if anchor is not None:
+            ph = anchor.find(f"{WP_NS}positionH")
+            if ph is not None:
+                al = ph.find(f"{WP_NS}align")
+                off = ph.find(f"{WP_NS}posOffset")
+                if al is not None and al.text:
+                    pos_h_align = al.text.strip().lower()
+                elif off is not None and off.text:
+                    try:
+                        pos_h_off = float(off.text) / EMU_PER_PT
+                    except Exception:
+                        pass
+            pv = anchor.find(f"{WP_NS}positionV")
+            if pv is not None:
+                al = pv.find(f"{WP_NS}align")
+                off = pv.find(f"{WP_NS}posOffset")
+                if al is not None and al.text:
+                    pos_v_align = al.text.strip().lower()
+                elif off is not None and off.text:
+                    try:
+                        pos_v_off = float(off.text) / EMU_PER_PT
+                    except Exception:
+                        pass
+
+        return {
+            "reader": reader,
+            "w_pt": w_pt,
+            "h_pt": h_pt,
+            "is_anchor": anchor is not None,
+            "is_behind": is_behind,
+            "pos_h_align": pos_h_align,
+            "pos_v_align": pos_v_align,
+            "pos_h_off": pos_h_off,
+            "pos_v_off": pos_v_off,
+        }
+
+    def _render_docx_header(
+        self,
+        c: canvas.Canvas,
+        zf: zipfile.ZipFile,
+        hdr_path: Optional[str],
+        mapa: Dict[str, str],
+        w_page: float,
+        h_page: float,
+        x_left: float,
+        x_right: float,
+        width_body: float,
+        margin_header: float,
+        default_sz: float,
+    ) -> None:
+        """Renderiza el encabezado real (word/header*.xml) con sus imágenes, marca de agua y texto."""
+        if not hdr_path:
+            return
+        try:
+            hdr_tree = ET.fromstring(zf.read(hdr_path))
+        except Exception:
+            return
+        rels_map = self._load_part_rels(zf, hdr_path)
+
+        # 1. Imágenes de fondo (behindDoc="1") y marcas de agua VML (<v:imagedata>)
+        for drawing in hdr_tree.iter(f"{W_NS}drawing"):
+            info = self._extract_drawing_image(drawing, zf, rels_map)
+            if not info or not info["is_behind"]:
+                continue
+            w_img, h_img = info["w_pt"], info["h_pt"]
+            if info["pos_h_align"] == "center":
+                x_img = (w_page - w_img) / 2.0
+            elif info["pos_h_align"] == "right":
+                x_img = x_right - w_img
+            elif info["pos_h_align"] == "left":
+                x_img = x_left
+            elif info["pos_h_off"] is not None:
+                x_img = info["pos_h_off"]
+            else:
+                x_img = (w_page - w_img) / 2.0
+
+            if info["pos_v_align"] == "center":
+                y_img = (h_page - h_img) / 2.0
+            elif info["pos_v_align"] == "top":
+                y_img = h_page - margin_header - h_img
+            elif info["pos_v_align"] == "bottom":
+                y_img = margin_header
+            elif info["pos_v_off"] is not None:
+                y_img = h_page - info["pos_v_off"] - h_img
+            else:
+                y_img = (h_page - h_img) / 2.0
+
+            c.saveState()
+            c.drawImage(info["reader"], x_img, y_img, width=w_img, height=h_img, mask="auto", preserveAspectRatio=True, anchor="c")
+            c.restoreState()
+
+        for img_data in hdr_tree.iter(f"{V_NS}imagedata"):
+            rid = img_data.get(f"{R_NS}id")
+            media_path = rels_map.get(rid or "")
+            if not media_path:
+                continue
             try:
-                rels_tree = ET.fromstring(zf.read(actual))
-                for rel in rels_tree:
-                    rid = rel.get("Id")
-                    target = rel.get("Target")
-                    if rid and target:
-                        resolved = resolve_media_path(target)
-                        if resolved:
-                            rels_map[rid] = resolved
+                reader = ImageReader(io.BytesIO(zf.read(media_path)))
+                c.saveState()
+                c.drawImage(reader, x_left + 15, 120, width=width_body - 30, height=h_page - 240, mask="auto", preserveAspectRatio=True, anchor="c")
+                c.restoreState()
             except Exception:
                 pass
-            return rels_map
 
-        header_xmls = sorted(
-            n for n in names_set if re.match(r"^word/header\d*\.xml$", n, re.IGNORECASE)
-        )
+        # 2. Imágenes en primer plano y párrafos de texto del encabezado
+        y_hdr = h_page - margin_header
+        for p in hdr_tree.findall(f"{W_NS}p"):
+            pPr = p.find(f"{W_NS}pPr")
+            jc_val = "left"
+            if pPr is not None:
+                jc = pPr.find(f"{W_NS}jc")
+                if jc is not None and jc.get(f"{W_NS}val"):
+                    jc_val = jc.get(f"{W_NS}val", "left")
 
-        for hdr_name in header_xmls:
-            base = os.path.basename(hdr_name)
-            rels_map = load_rels(f"word/_rels/{base}.rels")
-            if not rels_map:
-                continue
-            try:
-                hdr_tree = ET.fromstring(zf.read(hdr_name))
-            except Exception:
-                continue
-
-            # 1. DrawingML (<w:drawing>)
-            for drawing in hdr_tree.iter(f"{W_NS}drawing"):
-                blip = drawing.find(f".//{A_NS}blip")
-                if blip is None:
+            for drawing in p.iter(f"{W_NS}drawing"):
+                info = self._extract_drawing_image(drawing, zf, rels_map)
+                if not info or info["is_behind"]:
                     continue
-                rid = blip.get(f"{R_NS}embed") or blip.get(f"{R_NS}link")
-                media_path = rels_map.get(rid or "")
-                if not media_path:
-                    continue
+                w_img, h_img = info["w_pt"], info["h_pt"]
+                if w_img > width_body:
+                    scale = width_body / w_img
+                    w_img *= scale
+                    h_img *= scale
+                if jc_val == "right":
+                    x_img = x_right - w_img
+                elif jc_val == "center":
+                    x_img = (w_page - w_img) / 2.0
+                else:
+                    x_img = x_left
+                y_img = max(h_page - margin_header - h_img - 10.0, y_hdr - h_img)
+                c.drawImage(info["reader"], x_img, y_img, width=w_img, height=h_img, mask="auto", preserveAspectRatio=True, anchor="c")
+                y_hdr = min(y_hdr, y_img - 4.0)
 
-                anchor = drawing.find(f"{WP_NS}anchor")
-                is_behind = anchor is not None and str(anchor.get("behindDoc", "0")).lower() in ("1", "true")
+            txt_check = "".join(t.text for t in p.iter(f"{W_NS}t") if t.text)
+            if txt_check.strip():
+                y_hdr = self._render_docx_paragraph(
+                    c, p, mapa, zf, rels_map, x_left, x_right, width_body, w_page, h_page, y_hdr,
+                    margin_top=margin_header, margin_bottom=20.0, default_sz=default_sz,
+                    default_after=2.0, draw_page_chrome=lambda: None, allow_page_break=False,
+                )
 
-                doc_pr = drawing.find(f".//{WP_NS}docPr")
-                cnv_pr = drawing.find(f".//{PIC_NS}cNvPr")
-                meta_name = " ".join(
-                    filter(
-                        None,
-                        [
-                            (doc_pr.get("name") if doc_pr is not None else None),
-                            (doc_pr.get("descr") if doc_pr is not None else None),
-                            (cnv_pr.get("name") if cnv_pr is not None else None),
-                        ],
-                    )
-                ).lower()
+    def _render_docx_footer(
+        self,
+        c: canvas.Canvas,
+        zf: zipfile.ZipFile,
+        ftr_path: Optional[str],
+        mapa: Dict[str, str],
+        w_page: float,
+        h_page: float,
+        x_left: float,
+        x_right: float,
+        width_body: float,
+        margin_footer: float,
+        default_sz: float,
+    ) -> None:
+        """Renderiza el pie de página real (word/footer*.xml) con colores, tabuladores e imágenes."""
+        if not ftr_path:
+            return
+        try:
+            ftr_tree = ET.fromstring(zf.read(ftr_path))
+        except Exception:
+            return
+        rels_map = self._load_part_rels(zf, ftr_path)
+        p_elems = ftr_tree.findall(f"{W_NS}p")
+        non_empty = [
+            p for p in p_elems
+            if "".join(t.text for t in p.iter(f"{W_NS}t") if t.text).strip() or p.find(f".//{W_NS}drawing") is not None
+        ]
+        if not non_empty:
+            return
 
-                is_wm_hint = any(tok in meta_name for tok in ("watermark", "marca", "fondo", "wm"))
-                is_logo_hint = "logo" in meta_name
-
-                if is_behind or is_wm_hint:
-                    if wm_path is None:
-                        wm_path = media_path
-                elif is_logo_hint or drawing.find(f"{WP_NS}inline") is not None or anchor is not None:
-                    if logo_path is None:
-                        logo_path = media_path
-
-            # 2. VML (<v:imagedata>) usado por la herramienta nativa de Marca de agua de Word
-            if wm_path is None:
-                for img_data in hdr_tree.iter(f"{V_NS}imagedata"):
-                    rid = img_data.get(f"{R_NS}id")
-                    media_path = rels_map.get(rid or "")
-                    if media_path:
-                        wm_path = media_path
-                        break
-
-        def to_reader(path: Optional[str]) -> Optional[ImageReader]:
-            if not path:
-                return None
-            try:
-                return ImageReader(io.BytesIO(zf.read(path)))
-            except Exception:
-                return None
-
-        logo_img = to_reader(logo_path)
-        wm_img = to_reader(wm_path)
-
-        # Fallback por nombre explícito o relación de aspecto si alguna imagen no se resolvió vía XML
-        if logo_img is None or wm_img is None:
-            assigned = {p for p in (logo_path, wm_path) if p}
-            for name in sorted(names_set):
-                low = name.lower()
-                if not low.startswith("word/media/") or name in assigned:
-                    continue
-                if logo_img is None and "logo" in low:
-                    logo_img = to_reader(name)
-                    if logo_img is not None:
-                        assigned.add(name)
-                        continue
-                if wm_img is None and ("watermark" in low or "wm" in low or "marca" in low):
-                    wm_img = to_reader(name)
-                    if wm_img is not None:
-                        assigned.add(name)
-                        continue
-
-            for name in sorted(names_set):
-                low = name.lower()
-                if not low.startswith("word/media/") or name in assigned:
-                    continue
-                reader = to_reader(name)
-                if reader is None:
-                    continue
-                try:
-                    iw, ih = reader.getSize()
-                except Exception:
-                    continue
-                if iw > ih * 1.3 and logo_img is None:
-                    logo_img = reader
-                    assigned.add(name)
-                elif ih >= iw and wm_img is None:
-                    wm_img = reader
-                    assigned.add(name)
-
-        return logo_img, wm_img
+        # Estimar altura total para posicionar desde margin_footer hacia arriba
+        est_height = len(non_empty) * (default_sz + 5.0)
+        y_ftr = max(margin_footer + est_height, 42.0 + est_height)
+        for p in non_empty:
+            y_ftr = self._render_docx_paragraph(
+                c, p, mapa, zf, rels_map, x_left, x_right, width_body, w_page, h_page, y_ftr,
+                margin_top=20.0, margin_bottom=10.0, default_sz=default_sz,
+                default_after=2.0, draw_page_chrome=lambda: None, allow_page_break=False,
+            )
 
     def generar_pdf_desde_docx(self, docx_bytes: Optional[bytes], datos: Dict[str, Any]) -> bytes:
         """
-        Si existe plantilla Word (.docx) activa (docx_bytes), reemplaza todas las palabras clave
-        por los valores del registro y renderiza el documento en PDF.
-        Si no existe plantilla activa o falla la lectura, usa el generador por defecto actual.
+        Renderiza en PDF la plantilla Word (.docx) activa usando ReportLab puro,
+        respetando tamaño de página, márgenes, encabezado, pie de página, imágenes,
+        colores, estilos, tabuladores y tablas directamente desde el paquete OOXML.
         """
         if not docx_bytes:
             return self.generar_pdf(datos)
@@ -478,69 +707,124 @@ class ConstanciaActivacionPdfService:
 
             with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
                 doc_xml = zf.read("word/document.xml")
-                logo_img, wm_img = self._extraer_imagenes_header_docx(zf)
+                doc_rels = self._load_part_rels(zf, "word/document.xml")
 
-            tree = ET.fromstring(doc_xml)
-            body = tree.find(f"{W_NS}body")
-            if body is None:
-                return self.generar_pdf(datos)
+                # Leer tamaño de fuente y espaciado por defecto desde word/styles.xml
+                default_sz = 10.0
+                default_after = 4.0
+                if "word/styles.xml" in zf.namelist():
+                    try:
+                        st_tree = ET.fromstring(zf.read("word/styles.xml"))
+                        rpr_def = st_tree.find(f".//{W_NS}rPrDefault/{W_NS}rPr")
+                        if rpr_def is not None:
+                            sz_def = rpr_def.find(f"{W_NS}sz")
+                            if sz_def is not None and sz_def.get(f"{W_NS}val"):
+                                default_sz = float(sz_def.get(f"{W_NS}val", "20")) / 2.0
+                        ppr_def = st_tree.find(f".//{W_NS}pPrDefault/{W_NS}pPr/{W_NS}spacing")
+                        if ppr_def is not None and ppr_def.get(f"{W_NS}after"):
+                            default_after = float(ppr_def.get(f"{W_NS}after", "80")) / 20.0
+                    except Exception:
+                        pass
 
-            buffer = io.BytesIO()
-            c = canvas.Canvas(buffer, pagesize=letter)
-            w_page, h_page = letter  # 612 x 792 pt
-            x_left = 65.0
-            x_right = 547.0
-            width_body = x_right - x_left
+                tree = ET.fromstring(doc_xml)
+                body = tree.find(f"{W_NS}body")
+                if body is None:
+                    return self.generar_pdf(datos)
 
-            def draw_page_chrome():
-                # Marca de agua
-                if wm_img is not None:
-                    c.saveState()
-                    clip = c.beginPath()
-                    clip.rect(x_left, 60, width_body, h_page - 120)
-                    c.clipPath(clip, stroke=0, fill=0)
-                    c.drawImage(wm_img, x_left + 15, 120, width=440.0, height=560.0, mask="auto", preserveAspectRatio=True, anchor="c")
-                    c.restoreState()
-                elif os.path.exists(self.watermark_path):
-                    c.saveState()
-                    clip = c.beginPath()
-                    clip.rect(x_left, 60, width_body, h_page - 120)
-                    c.clipPath(clip, stroke=0, fill=0)
-                    c.drawImage(self.watermark_path, x_left + 15, 120, width=440.0, height=560.0, mask="auto", preserveAspectRatio=True, anchor="c")
-                    c.restoreState()
+                # Leer geometría real de página y referencias a header/footer desde <w:sectPr>
+                sectPr = body.find(f"{W_NS}sectPr")
+                w_page, h_page = letter  # 612 x 792 pt
+                margin_top = 108.0
+                margin_bottom = 72.0
+                margin_left = 65.0
+                margin_right = 65.0
+                margin_header = 30.0
+                margin_footer = 35.0
+                hdr_path: Optional[str] = None
+                ftr_path: Optional[str] = None
 
-                # Logo superior
-                if logo_img is not None:
-                    c.drawImage(logo_img, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto", preserveAspectRatio=True, anchor="ne")
-                elif os.path.exists(self.logo_path):
-                    c.drawImage(self.logo_path, x_right - 230.0, h_page - 80, width=230.0, height=58.0, mask="auto", preserveAspectRatio=True, anchor="ne")
+                if sectPr is not None:
+                    pgSz = sectPr.find(f"{W_NS}pgSz")
+                    if pgSz is not None:
+                        try:
+                            w_tw = float(pgSz.get(f"{W_NS}w") or 12240)
+                            h_tw = float(pgSz.get(f"{W_NS}h") or 15840)
+                            if w_tw > 0 and h_tw > 0:
+                                w_page, h_page = w_tw / 20.0, h_tw / 20.0
+                        except Exception:
+                            pass
+                    pgMar = sectPr.find(f"{W_NS}pgMar")
+                    if pgMar is not None:
+                        for attr, var_name in (
+                            ("top", "top"), ("bottom", "bottom"),
+                            ("left", "left"), ("right", "right"),
+                            ("header", "header"), ("footer", "footer"),
+                        ):
+                            raw_v = pgMar.get(f"{W_NS}{attr}")
+                            if raw_v:
+                                try:
+                                    val_pt = abs(float(raw_v)) / 20.0
+                                    if var_name == "top":
+                                        margin_top = val_pt
+                                    elif var_name == "bottom":
+                                        margin_bottom = val_pt
+                                    elif var_name == "left":
+                                        margin_left = val_pt
+                                    elif var_name == "right":
+                                        margin_right = val_pt
+                                    elif var_name == "header":
+                                        margin_header = val_pt
+                                    elif var_name == "footer":
+                                        margin_footer = val_pt
+                                except Exception:
+                                    pass
 
-                # Pie de página institucional
-                y_footer = 42.0
-                c.setFont("Helvetica-Bold", 9)
-                c.setFillColor(colors.HexColor("#334155"))
-                c.drawString(x_left, y_footer + 14, "Síguenos en:")
-                c.setFont("Helvetica-Bold", 9.5)
-                c.setFillColor(colors.HexColor("#0284c7"))
-                c.drawString(x_left, y_footer, "www.jcc.gov.co")
-                c.setFont("Helvetica-Bold", 11)
-                c.setFillColor(colors.HexColor("#0284c7"))
-                c.drawRightString(x_right, y_footer + 4, "#TuHistoriaNuestraHistoria")
+                    for href in sectPr.findall(f"{W_NS}headerReference"):
+                        if href.get(f"{W_NS}type", "default") == "default":
+                            hdr_path = doc_rels.get(href.get(f"{R_NS}id") or "")
+                            break
+                    for fref in sectPr.findall(f"{W_NS}footerReference"):
+                        if fref.get(f"{W_NS}type", "default") == "default":
+                            ftr_path = doc_rels.get(fref.get(f"{R_NS}id") or "")
+                            break
 
-            draw_page_chrome()
-            y = h_page - 108.0
+                x_left = margin_left
+                x_right = w_page - margin_right
+                width_body = max(100.0, x_right - x_left)
 
-            for elem in body:
-                tag = elem.tag.split("}")[-1]
-                if tag == "p":
-                    y = self._render_docx_paragraph(c, elem, mapa, x_left, x_right, width_body, w_page, h_page, y, draw_page_chrome)
-                elif tag == "tbl":
-                    y = self._render_docx_table(c, elem, mapa, x_left, x_right, width_body, h_page, y, draw_page_chrome)
+                buffer = io.BytesIO()
+                c = canvas.Canvas(buffer, pagesize=(w_page, h_page))
 
-            c.showPage()
-            c.save()
-            buffer.seek(0)
-            return buffer.getvalue()
+                def draw_page_chrome():
+                    self._render_docx_header(
+                        c, zf, hdr_path, mapa, w_page, h_page, x_left, x_right, width_body, margin_header, default_sz
+                    )
+                    self._render_docx_footer(
+                        c, zf, ftr_path, mapa, w_page, h_page, x_left, x_right, width_body, margin_footer, default_sz
+                    )
+
+                draw_page_chrome()
+                y = h_page - margin_top
+
+                for elem in body:
+                    tag = elem.tag.split("}")[-1]
+                    if tag == "p":
+                        y = self._render_docx_paragraph(
+                            c, elem, mapa, zf, doc_rels, x_left, x_right, width_body, w_page, h_page, y,
+                            margin_top=margin_top, margin_bottom=margin_bottom, default_sz=default_sz,
+                            default_after=default_after, draw_page_chrome=draw_page_chrome,
+                        )
+                    elif tag == "tbl":
+                        y = self._render_docx_table(
+                            c, elem, mapa, x_left, x_right, width_body, h_page, y,
+                            margin_top=margin_top, margin_bottom=margin_bottom, default_sz=default_sz,
+                            draw_page_chrome=draw_page_chrome,
+                        )
+
+                c.showPage()
+                c.save()
+                buffer.seek(0)
+                return buffer.getvalue()
         except Exception as e_docx:
             print(f"[ConstanciaActivacionPdfService] Fallback a generador por defecto tras error en .docx: {e_docx}")
             return self.generar_pdf(datos)
@@ -550,19 +834,29 @@ class ConstanciaActivacionPdfService:
         c: canvas.Canvas,
         p_elem: ET.Element,
         mapa: Dict[str, str],
+        zf: zipfile.ZipFile,
+        rels_map: Dict[str, str],
         x_left: float,
         x_right: float,
         width_body: float,
         w_page: float,
         h_page: float,
         y: float,
+        margin_top: float,
+        margin_bottom: float,
+        default_sz: float,
+        default_after: float,
         draw_page_chrome,
+        allow_page_break: bool = True,
     ) -> float:
         pPr = p_elem.find(f"{W_NS}pPr")
         jc_val = "left"
         before_pt = 0.0
-        after_pt = 4.0
-        tab_pos_pt: Optional[float] = None
+        after_pt = default_after
+        line_mult = 1.35
+        indent_left = 0.0
+        is_list_item = False
+        tab_stops: List[Tuple[str, float]] = []
 
         if pPr is not None:
             jc = pPr.find(f"{W_NS}jc")
@@ -577,127 +871,181 @@ class ConstanciaActivacionPdfService:
                         pass
                 if spacing.get(f"{W_NS}after"):
                     try:
-                        after_pt = float(spacing.get(f"{W_NS}after", "80")) / 20.0
+                        after_pt = float(spacing.get(f"{W_NS}after", str(default_after * 20))) / 20.0
                     except Exception:
                         pass
+                if spacing.get(f"{W_NS}line"):
+                    try:
+                        line_val = float(spacing.get(f"{W_NS}line", "240"))
+                        line_rule = str(spacing.get(f"{W_NS}lineRule") or "auto").lower()
+                        if line_rule == "auto" and line_val > 0:
+                            line_mult = max(1.1, min(2.5, line_val / 240.0 * 1.15))
+                    except Exception:
+                        pass
+            ind = pPr.find(f"{W_NS}ind")
+            if ind is not None and ind.get(f"{W_NS}left"):
+                try:
+                    indent_left = max(0.0, float(ind.get(f"{W_NS}left", "0")) / 20.0)
+                except Exception:
+                    pass
+            if pPr.find(f"{W_NS}numPr") is not None:
+                is_list_item = True
+                indent_left = max(indent_left, 14.0)
             tabs = pPr.find(f"{W_NS}tabs")
             if tabs is not None:
-                tab_el = tabs.find(f"{W_NS}tab")
-                if tab_el is not None and tab_el.get(f"{W_NS}pos"):
-                    try:
-                        tab_pos_pt = float(tab_el.get(f"{W_NS}pos", "3600")) / 20.0
-                    except Exception:
-                        pass
+                for tab_el in tabs.findall(f"{W_NS}tab"):
+                    tval = str(tab_el.get(f"{W_NS}val") or "left").lower()
+                    if tval == "clear":
+                        continue
+                    if tab_el.get(f"{W_NS}pos"):
+                        try:
+                            tab_stops.append((tval, float(tab_el.get(f"{W_NS}pos", "3600")) / 20.0))
+                        except Exception:
+                            pass
 
-        # Extraer runs y detectar si hay tabulador o placeholders divididos entre runs
-        segments: List[List[Tuple[str, bool, float]]] = [[]]
-        max_font_sz = 10.0
-        for r in p_elem.findall(f"{W_NS}r"):
-            rPr = r.find(f"{W_NS}rPr")
-            b_el = rPr.find(f"{W_NS}b") if rPr is not None else None
-            is_bold = b_el is not None and str(b_el.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
-            sz_pt = 10.0
-            if rPr is not None:
-                sz_el = rPr.find(f"{W_NS}sz")
-                if sz_el is not None and sz_el.get(f"{W_NS}val"):
-                    try:
-                        sz_pt = float(sz_el.get(f"{W_NS}val", "20")) / 2.0
-                    except Exception:
-                        pass
-            if sz_pt > max_font_sz:
-                max_font_sz = sz_pt
+        # Renderizar imágenes inline dentro del párrafo (si el cuerpo contiene <w:drawing>)
+        for drawing in p_elem.findall(f".//{W_NS}drawing"):
+            info = self._extract_drawing_image(drawing, zf, rels_map)
+            if not info or info["is_behind"]:
+                continue
+            w_img, h_img = info["w_pt"], info["h_pt"]
+            if w_img > width_body:
+                scale = width_body / w_img
+                w_img *= scale
+                h_img *= scale
+            if allow_page_break and y - h_img < margin_bottom:
+                c.showPage()
+                draw_page_chrome()
+                y = h_page - margin_top
+            if jc_val == "center":
+                x_img = x_left + (width_body - w_img) / 2.0
+            elif jc_val == "right":
+                x_img = x_right - w_img
+            else:
+                x_img = x_left + indent_left
+            y -= before_pt
+            c.drawImage(info["reader"], x_img, y - h_img, width=w_img, height=h_img, mask="auto", preserveAspectRatio=True, anchor="c")
+            y -= h_img + max(4.0, after_pt)
+            before_pt = 0.0
 
+        # Extraer runs (incluyendo hyperlinks) preservando estilo por run y separando por <w:tab>
+        segments: List[List[Tuple[str, Dict[str, Any]]]] = [[]]
+        max_font_sz = default_sz
+        run_elems: List[ET.Element] = []
+        for child in p_elem:
+            ctag = child.tag.split("}")[-1]
+            if ctag == "r":
+                run_elems.append(child)
+            elif ctag in ("hyperlink", "ins", "smartTag", "sdt"):
+                run_elems.extend(child.iter(f"{W_NS}r"))
+
+        for r in run_elems:
+            st = self._extract_run_style(r.find(f"{W_NS}rPr"), default_sz)
+            if st["size"] > max_font_sz:
+                max_font_sz = st["size"]
             for child in r:
                 ctag = child.tag.split("}")[-1]
                 if ctag == "tab":
                     segments.append([])
+                elif ctag == "br":
+                    segments[-1].append(("\n", st))
                 elif ctag == "t" and child.text:
-                    segments[-1].append((child.text, is_bold, sz_pt))
+                    segments[-1].append((child.text, st))
 
-        full_raw = "".join("".join(t for t, _, _ in seg) for seg in segments)
+        full_raw = "".join("".join(t for t, _ in seg) for seg in segments)
         if not full_raw.strip():
-            return y - max(6.0, before_pt + after_pt)
+            return y - max(4.0, before_pt + after_pt)
+
+        if is_list_item and segments[0]:
+            first_st = segments[0][0][1]
+            segments[0].insert(0, ("• ", first_st))
+
+        eff_left = x_left + indent_left
+        eff_width = max(60.0, x_right - eff_left)
 
         y -= before_pt
-        if y < 85.0:
+        if allow_page_break and y < margin_bottom + max_font_sz:
             c.showPage()
             draw_page_chrome()
-            y = h_page - 108.0
+            y = h_page - margin_top
 
-        # Caso 1: Párrafo con tabulador (etiqueta: \t valor)
+        # Caso 1: Párrafo con tabuladores (ej. "Etiqueta:\tValor" o pie "izq\tder")
         if len(segments) >= 2:
-            left_text = self._reemplazar_placeholders("".join(t for t, _, _ in segments[0]), mapa)
-            right_text = self._reemplazar_placeholders("".join("".join(t for t, _, _ in seg) for seg in segments[1:]), mapa)
-            left_bold = any(b for _, b, _ in segments[0])
-            right_bold = any(b for seg in segments[1:] for _, b, _ in seg)
+            left_html = self._runs_to_html(segments[0], mapa)
+            right_runs = [item for seg in segments[1:] for item in seg]
+            right_html = self._runs_to_html(right_runs, mapa)
 
-            y -= max_font_sz + 3.0
-            c.setFillColor(colors.HexColor("#0f172a"))
-            c.setFont("Helvetica-Bold" if left_bold else "Helvetica", max_font_sz)
-            c.drawString(x_left, y, left_text)
+            left_plain = self._reemplazar_placeholders("".join(t for t, _ in segments[0]), mapa)
+            left_st = segments[0][0][1] if segments[0] else {"pdf_font": "Helvetica", "size": max_font_sz, "color": "#0f172a"}
+            right_st = right_runs[0][1] if right_runs else {"pdf_font": "Helvetica", "size": max_font_sz, "color": "#0f172a"}
 
-            col_offset = tab_pos_pt if tab_pos_pt is not None else max(150.0, c.stringWidth(left_text, "Helvetica-Bold", max_font_sz) + 14.0)
-            label_w = c.stringWidth(left_text, "Helvetica-Bold" if left_bold else "Helvetica", max_font_sz)
+            tab_align, tab_pos = tab_stops[0] if tab_stops else ("left", None)
+            label_w = c.stringWidth(left_plain, left_st["pdf_font"], left_st["size"])
+
+            if tab_align == "right":
+                # Ej. pie de página con texto izquierdo y texto alineado a la derecha
+                target_right = min(x_right, eff_left + tab_pos) if tab_pos is not None else x_right
+                right_plain = self._reemplazar_placeholders("".join(t for t, _ in right_runs), mapa)
+                y -= max_font_sz + 3.0
+                c.setFillColor(colors.HexColor(left_st["color"]))
+                c.setFont(left_st["pdf_font"], left_st["size"])
+                c.drawString(eff_left, y, left_plain)
+                c.setFillColor(colors.HexColor(right_st["color"]))
+                c.setFont(right_st["pdf_font"], right_st["size"])
+                c.drawRightString(target_right, y, right_plain)
+                return y - max(2.0, after_pt)
+
+            col_offset = tab_pos if tab_pos is not None else max(150.0, label_w + 14.0)
             if col_offset < label_w + 10.0:
                 col_offset = label_w + 10.0
 
-            c.setFont("Helvetica-Bold" if right_bold else "Helvetica", max_font_sz)
-            c.drawString(x_left + col_offset, y, right_text)
-            return y - max(3.0, after_pt)
+            p_left = Paragraph(
+                left_html,
+                ParagraphStyle(name="TabL", fontName=left_st["pdf_font"], fontSize=left_st["size"], leading=max_font_sz * line_mult, textColor=colors.HexColor(left_st["color"])),
+            )
+            rem_width = max(80.0, x_right - (eff_left + col_offset))
+            p_right = Paragraph(
+                right_html,
+                ParagraphStyle(name="TabR", fontName=right_st["pdf_font"], fontSize=right_st["size"], leading=max_font_sz * line_mult, textColor=colors.HexColor(right_st["color"])),
+            )
+            _, hl = p_left.wrap(max(60.0, col_offset - 4.0), 400)
+            _, hr = p_right.wrap(rem_width, 400)
+            row_h = max(hl, hr)
 
-        # Caso 2: Párrafo continuo (centrado, justificado o alineado)
-        # Reconstruir HTML para Paragraph de ReportLab reemplazando placeholders sobre el texto unido
-        any_bold = any(b for _, b, _ in segments[0])
-        all_bold = bool(segments[0]) and all(b for _, b, _ in segments[0])
-        replaced_full = self._reemplazar_placeholders(full_raw, mapa)
+            if allow_page_break and y - row_h < margin_bottom:
+                c.showPage()
+                draw_page_chrome()
+                y = h_page - margin_top
 
-        if jc_val == "center" and len(replaced_full) < 95:
-            y -= max_font_sz + 4.0
-            c.setFillColor(colors.HexColor("#0f172a"))
-            c.setFont("Helvetica-Bold" if any_bold else "Helvetica", max_font_sz)
-            c.drawCentredString(w_page / 2.0, y, replaced_full.strip())
-            return y - max(3.0, after_pt)
+            p_left.drawOn(c, eff_left, y - hl)
+            p_right.drawOn(c, eff_left + col_offset, y - hr)
+            return y - row_h - max(2.0, after_pt)
 
+        # Caso 2: Párrafo continuo (centrado, justificado, derecha o izquierda) con estilos completos
         align_map = {
             "center": TA_CENTER,
             "both": TA_JUSTIFY,
             "distribute": TA_JUSTIFY,
             "right": TA_RIGHT,
         }
+        base_st = segments[0][0][1] if segments[0] else {"pdf_font": "Helvetica", "size": max_font_sz, "color": "#0f172a"}
         p_style = ParagraphStyle(
             name="DocxParagraph",
-            fontName="Helvetica-Bold" if all_bold else "Helvetica",
+            fontName=base_st["pdf_font"],
             fontSize=max_font_sz,
-            leading=max_font_sz * 1.45,
+            leading=max_font_sz * line_mult,
             alignment=align_map.get(jc_val, TA_LEFT),
-            textColor=colors.HexColor("#0f172a"),
+            textColor=colors.HexColor(base_st["color"]),
         )
-
-        # Si mezcla negrita e inline normal (ej. "Nombre completo: {NOMBRE_COMPLETO}" sin tab)
-        if any_bold and not all_bold:
-            parts_html = []
-            # Unir runs contiguos con mismo bold para no cortar placeholders
-            grouped: List[Tuple[str, bool]] = []
-            for txt, b, _ in segments[0]:
-                if grouped and grouped[-1][1] == b:
-                    grouped[-1] = (grouped[-1][0] + txt, b)
-                else:
-                    grouped.append((txt, b))
-            for g_txt, g_bold in grouped:
-                rep = xml_escape(self._reemplazar_placeholders(g_txt, mapa))
-                parts_html.append(f"<b>{rep}</b>" if g_bold else rep)
-            html_text = "".join(parts_html)
-        else:
-            html_text = xml_escape(replaced_full)
-
+        html_text = self._runs_to_html(segments[0], mapa)
         para = Paragraph(html_text, p_style)
-        _, h_p = para.wrap(width_body, 400)
-        if y - h_p < 75.0:
+        _, h_p = para.wrap(eff_width, 600)
+        if allow_page_break and y - h_p < margin_bottom:
             c.showPage()
             draw_page_chrome()
-            y = h_page - 108.0
-        para.drawOn(c, x_left, y - h_p)
-        return y - h_p - max(4.0, after_pt)
+            y = h_page - margin_top
+        para.drawOn(c, eff_left, y - h_p)
+        return y - h_p - max(2.0, after_pt)
 
     def _render_docx_table(
         self,
@@ -709,36 +1057,141 @@ class ConstanciaActivacionPdfService:
         width_body: float,
         h_page: float,
         y: float,
+        margin_top: float,
+        margin_bottom: float,
+        default_sz: float,
         draw_page_chrome,
     ) -> float:
         rows = tbl_elem.findall(f"{W_NS}tr")
         if not rows:
             return y
+
+        # Detectar si la tabla tiene bordes desactivados explícitamente
+        has_borders = True
+        tblPr = tbl_elem.find(f"{W_NS}tblPr")
+        if tblPr is not None:
+            borders = tblPr.find(f"{W_NS}tblBorders")
+            if borders is not None:
+                vals = {str(b.get(f"{W_NS}val") or "").lower() for b in borders}
+                if vals and vals.issubset({"none", "nil"}):
+                    has_borders = False
+
+        # Anchos reales de columna desde <w:tblGrid><w:gridCol w:w="..."/>
+        grid_cols: List[float] = []
+        tblGrid = tbl_elem.find(f"{W_NS}tblGrid")
+        if tblGrid is not None:
+            for gc in tblGrid.findall(f"{W_NS}gridCol"):
+                if gc.get(f"{W_NS}w"):
+                    try:
+                        grid_cols.append(float(gc.get(f"{W_NS}w", "2000")) / 20.0)
+                    except Exception:
+                        pass
+        if grid_cols and sum(grid_cols) > 0:
+            total_g = sum(grid_cols)
+            scale = min(1.0, width_body / total_g)
+            grid_cols = [w * scale for w in grid_cols]
+
         y -= 6.0
+        pad_x = 5.0
+        pad_y = 4.0
+
         for tr in rows:
             cells = tr.findall(f"{W_NS}tc")
             if not cells:
                 continue
-            if y < 90.0:
+
+            if len(grid_cols) == len(cells):
+                col_widths = grid_cols
+            else:
+                col_widths = [width_body / max(1, len(cells))] * len(cells)
+
+            # Construir Paragraphs envueltos y calcular altura real de la fila
+            cell_items: List[Tuple[List[Paragraph], float, Optional[str], float]] = []
+            max_row_h = 16.0
+
+            for idx, tc in enumerate(cells):
+                cw = col_widths[idx]
+                shd_hex: Optional[str] = None
+                tcPr = tc.find(f"{W_NS}tcPr")
+                if tcPr is not None:
+                    shd = tcPr.find(f"{W_NS}shd")
+                    if shd is not None:
+                        fill = str(shd.get(f"{W_NS}fill") or "").strip().lstrip("#")
+                        if len(fill) == 6 and fill.lower() not in ("auto", "ffffff") and all(ch in "0123456789abcdefABCDEF" for ch in fill):
+                            shd_hex = f"#{fill}"
+
+                paras: List[Paragraph] = []
+                total_h = 0.0
+                for p in tc.findall(f"{W_NS}p"):
+                    runs: List[Tuple[str, Dict[str, Any]]] = []
+                    max_sz = min(default_sz, 9.5)
+                    for r in p.iter(f"{W_NS}r"):
+                        st = self._extract_run_style(r.find(f"{W_NS}rPr"), min(default_sz, 9.5))
+                        if st["size"] > max_sz:
+                            max_sz = st["size"]
+                        for ch in r:
+                            ctag = ch.tag.split("}")[-1]
+                            if ctag == "t" and ch.text:
+                                runs.append((ch.text, st))
+                            elif ctag == "br":
+                                runs.append(("\n", st))
+                    html = self._runs_to_html(runs, mapa)
+                    if not html.strip():
+                        continue
+                    jc_val = "left"
+                    pPr = p.find(f"{W_NS}pPr")
+                    if pPr is not None:
+                        jc = pPr.find(f"{W_NS}jc")
+                        if jc is not None and jc.get(f"{W_NS}val"):
+                            jc_val = jc.get(f"{W_NS}val", "left")
+                    align_map = {"center": TA_CENTER, "right": TA_RIGHT, "both": TA_JUSTIFY}
+                    para = Paragraph(
+                        html,
+                        ParagraphStyle(
+                            name="TblCell",
+                            fontName="Helvetica",
+                            fontSize=max_sz,
+                            leading=max_sz * 1.3,
+                            alignment=align_map.get(jc_val, TA_LEFT),
+                            textColor=colors.HexColor("#0f172a"),
+                        ),
+                    )
+                    _, hp = para.wrap(max(20.0, cw - 2 * pad_x), 400)
+                    paras.append(para)
+                    total_h += hp + 2.0
+
+                cell_h = max(16.0, total_h + 2 * pad_y)
+                if cell_h > max_row_h:
+                    max_row_h = cell_h
+                cell_items.append((paras, cw, shd_hex, total_h))
+
+            if y - max_row_h < margin_bottom:
                 c.showPage()
                 draw_page_chrome()
-                y = h_page - 108.0
-            col_w = width_body / max(1, len(cells))
-            y -= 15.0
-            for idx, tc in enumerate(cells):
-                raw_cell = " ".join(
-                    "".join(t.text for t in p.iter(f"{W_NS}t") if t.text)
-                    for p in tc.findall(f"{W_NS}p")
-                ).strip()
-                text_cell = self._reemplazar_placeholders(raw_cell, mapa)
-                b_cell = tc.find(f".//{W_NS}b")
-                is_bold = b_cell is not None and str(b_cell.get(f"{W_NS}val", "1")).lower() not in ("0", "false")
-                c.setFillColor(colors.HexColor("#0f172a"))
-                c.setFont("Helvetica-Bold" if is_bold else "Helvetica", 9.5)
-                c.drawString(x_left + idx * col_w + 4.0, y, text_cell[:75])
-            c.setStrokeColor(colors.HexColor("#e2e8f0"))
-            c.setLineWidth(0.5)
-            c.line(x_left, y - 4.0, x_right, y - 4.0)
+                y = h_page - margin_top
+
+            cur_x = x_left
+            row_bottom = y - max_row_h
+            for paras, cw, shd_hex, _ in cell_items:
+                if shd_hex:
+                    c.saveState()
+                    c.setFillColor(colors.HexColor(shd_hex))
+                    c.rect(cur_x, row_bottom, cw, max_row_h, stroke=0, fill=1)
+                    c.restoreState()
+                if has_borders:
+                    c.setStrokeColor(colors.HexColor("#cbd5e1"))
+                    c.setLineWidth(0.5)
+                    c.rect(cur_x, row_bottom, cw, max_row_h, stroke=1, fill=0)
+
+                cur_y = y - pad_y
+                for para in paras:
+                    _, hp = para.wrap(max(20.0, cw - 2 * pad_x), 400)
+                    para.drawOn(c, cur_x + pad_x, cur_y - hp)
+                    cur_y -= hp + 2.0
+                cur_x += cw
+
+            y = row_bottom
+
         return y - 8.0
 
     def generar_pdf(self, datos: Dict[str, Any]) -> bytes:
