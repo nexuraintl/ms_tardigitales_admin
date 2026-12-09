@@ -3,7 +3,7 @@ import json
 import math
 import hashlib
 import secrets
-from app.constants import CARD_SECURITY_SALT
+from app.constants import CARD_SECURITY_SALT, DEFAULT_CLIENT_ID
 from app.core.crypto import encrypt_secret
 from datetime import datetime, timezone, timedelta
 
@@ -124,6 +124,25 @@ class TarjetasRepository:
                     )
                 except Exception as e_tbl:
                     print(f"[SchemaMigration] Advertencia creando tn_tarjetavirtual_actualizaciones_historial: {e_tbl}")
+
+                # 4.1. Tabla tn_tarjetavirtual_tipos_historial (HU Primera vez -> Duplicado)
+                try:
+                    await cursor.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS tn_tarjetavirtual_tipos_historial (
+                            id INT AUTO_INCREMENT PRIMARY KEY,
+                            tarjeta_id INT NOT NULL,
+                            tipo_tarjeta ENUM('contadores','sociedades') NOT NULL DEFAULT 'contadores',
+                            tipo_asociado VARCHAR(50) NOT NULL,
+                            fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            origen VARCHAR(30) NOT NULL DEFAULT 'MYJCC',
+                            UNIQUE KEY uk_tipo_hist_tarjeta (tarjeta_id, tipo_tarjeta, tipo_asociado),
+                            KEY idx_tipo_hist_fecha (tarjeta_id, tipo_tarjeta, fecha)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                        """
+                    )
+                except Exception as e_th:
+                    print(f"[SchemaMigration] Advertencia creando tn_tarjetavirtual_tipos_historial: {e_th}")
 
                 # 4.5. Tabla tn_tarjetavirtual_plantillas_activacion y semilla inicial
                 try:
@@ -759,6 +778,7 @@ class TarjetasRepository:
                             tts.representante_legal AS representante, 
                             tts.estado AS estado_tarjeta, 
                             tts.estado AS tarjeta, 
+                            tts.tipo_asociado,
                             DATE_FORMAT(tts.fecha_emision, '%%Y-%%m-%%d %%H:%%i:%%s') AS fecha_emision, 
                             tts.foto
                         FROM tn_tarjetavirtual_sociedades tts 
@@ -784,6 +804,7 @@ class TarjetasRepository:
                             ttc.no_tarjeta AS matricula, 
                             ttc.estado AS estado_tarjeta, 
                             ttc.estado AS tarjeta, 
+                            ttc.tipo_asociado,
                             ttc.correo, 
                             ttc.universidad, 
                             DATE_FORMAT(ttc.fecha_emision, '%%Y-%%m-%%d %%H:%%i:%%s') AS fecha_emision, 
@@ -812,6 +833,7 @@ class TarjetasRepository:
                             tts.representante_legal AS representante, 
                             tts.estado AS estado_tarjeta, 
                             tts.estado AS tarjeta, 
+                            tts.tipo_asociado,
                             DATE_FORMAT(tts.fecha_emision, '%%Y-%%m-%%d %%H:%%i:%%s') AS fecha_emision, 
                             tts.foto
                         FROM tn_tarjetavirtual_sociedades tts 
@@ -875,6 +897,66 @@ class TarjetasRepository:
                     print(f"[TarjetasRepository] Error consultando actualizaciones de datos personales para {tarjeta_id}: {e_act}")
                     actualizaciones = []
 
+                # 5. Obtener historial de tipo (Primera vez -> Duplicado)
+                tipos = []
+                tipo_labels_map = {
+                    "primeravez": "Primera vez",
+                    "primera vez": "Primera vez",
+                    "duplicado": "Duplicado",
+                    "sustitucion": "Sustitución",
+                    "sustitución": "Sustitución",
+                    "modificacion": "Modificación",
+                    "modificación": "Modificación",
+                }
+                try:
+                    tipo_hist = "sociedades" if (
+                        (tipo and "sociedad" in tipo.lower())
+                        or (tarjeta and tarjeta.get("nit") and not tarjeta.get("no_documento"))
+                    ) else "contadores"
+                    await cursor.execute(
+                        """
+                        SELECT
+                            id,
+                            tarjeta_id,
+                            tipo_tarjeta,
+                            tipo_asociado,
+                            origen,
+                            DATE_FORMAT(fecha, '%%Y-%%m-%%d %%H:%%i') AS fecha
+                        FROM tn_tarjetavirtual_tipos_historial
+                        WHERE tarjeta_id = %s AND tipo_tarjeta = %s
+                        ORDER BY fecha ASC, id ASC
+                        """,
+                        (tarjeta_id, tipo_hist)
+                    )
+                    rows_tipos = await cursor.fetchall()
+                    for rt in (rows_tipos or []):
+                        raw_t = str(rt.get("tipo_asociado") or "").strip()
+                        lbl_t = tipo_labels_map.get(raw_t.lower(), raw_t or "Primera vez")
+                        tipos.append({
+                            "id": rt.get("id"),
+                            "tipo_asociado": raw_t,
+                            "tipo_label": lbl_t,
+                            "fecha": rt.get("fecha"),
+                            "origen": rt.get("origen")
+                        })
+                except Exception as e_tip:
+                    print(f"[TarjetasRepository] Error consultando historial de tipo para {tarjeta_id}: {e_tip}")
+                    tipos = []
+
+                if not tipos and tarjeta:
+                    raw_t = str(tarjeta.get("tipo_asociado") or "primeraVez").strip()
+                    lbl_t = tipo_labels_map.get(raw_t.lower(), raw_t or "Primera vez")
+                    fecha_em = str(tarjeta.get("fecha_emision") or "").strip()
+                    fecha_em_ui = fecha_em[:16] if len(fecha_em) >= 16 else (fecha_em or "")
+                    if fecha_em_ui:
+                        tipos = [{
+                            "id": 0,
+                            "tipo_asociado": raw_t,
+                            "tipo_label": lbl_t,
+                            "fecha": fecha_em_ui,
+                            "origen": "EMISION"
+                        }]
+
                 # Si no hay estados explícitos aún para este ID, generar registro inicial de emisión
                 if not estados:
                     estados = [
@@ -892,7 +974,8 @@ class TarjetasRepository:
                     "tarjeta": tarjeta,
                     "estados": estados or [],
                     "lecturas": lecturas or [],
-                    "actualizaciones": actualizaciones or []
+                    "actualizaciones": actualizaciones or [],
+                    "tipos": tipos or []
                 }
         finally:
             conn.close()
@@ -2101,17 +2184,21 @@ class TarjetasRepository:
         data_jcc: Dict[str, Any],
         usuario: str,
         ip: Optional[str] = None,
-        client_id: Optional[int] = None
+        client_id: Optional[int] = None,
+        origen: str = "MANUAL"
     ) -> Dict[str, Any]:
         """
-        HU: Actualización de datos personales de Contadores y Sociedades desde MYJCC.
-        - Actualiza atómicamente los campos retornados por MYJCC sin sobrescribir con valores vacíos o nulos.
-        - Preserva intactos: estado de la tarjeta, número de tarjeta/inscripción, expediente, documento/NIT,
-          fechas de emisión y activación, hashes y versión de firma institucional.
-        - Registra trazabilidad en tn_tarjetavirtual_actualizaciones_historial.
+        HU Actualización automática de datos y aviso público:
+        - Compara atómicamente (SELECT ... FOR UPDATE) los valores actuales vs. los retornados por MYJCC.
+        - Actualiza todos los campos no vacíos que hayan cambiado sin sobrescribir con nulos ni vacíos.
+        - Evalúa si cambió al menos uno de los 7 campos públicos de la tarjeta (hubo_cambio_publico).
+        - Reglas de historial en tn_tarjetavirtual_actualizaciones_historial:
+          * MANUAL: siempre registra la ejecución (conforme al comportamiento vigente), incluso sin cambios.
+          * AUTOMATICO: solo registra cuando se confirman cambios reales guardados en BD.
         """
         tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
         tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
+        origen_norm = "AUTOMATICO" if str(origen or "").strip().upper() in ("AUTOMATICO", "CRON", "PROGRAMADO") else "MANUAL"
 
         def clean_val(val: Any) -> Optional[str]:
             if val is None:
@@ -2119,11 +2206,66 @@ class TarjetasRepository:
             s = str(val).strip()
             return s if s != "" else None
 
-        set_clauses: List[str] = []
-        params: List[Any] = []
+        DATE_COLS = {"fecha_resolucion", "fecha_grado"}
+        DATETIME_COLS = {"fecha_estado", "fecha_radicacion"}
+        INT_COLS = {"no_expd", "no_documento"}
+
+        def norm_for_compare(col: str, val: Any) -> str:
+            if val is None:
+                return ""
+            if hasattr(val, "strftime"):
+                if col in DATE_COLS:
+                    return val.strftime("%Y-%m-%d")
+                return val.strftime("%Y-%m-%d %H:%M:%S")
+            s = " ".join(str(val).strip().split())
+            if not s:
+                return ""
+            if col in DATE_COLS:
+                return s[:10]
+            if col in DATETIME_COLS:
+                if len(s) == 10:
+                    return s
+                return s[:19].replace("T", " ")
+            if col in INT_COLS:
+                digits = "".join(c for c in s if c.isdigit())
+                if digits:
+                    return str(int(digits))
+                return s
+            return s
+
+        def values_differ(col: str, current_val: Any, incoming_val: str) -> bool:
+            cur_n = norm_for_compare(col, current_val)
+            inc_n = norm_for_compare(col, incoming_val)
+            if not inc_n:
+                return False
+            if col in DATETIME_COLS and len(inc_n) == 10 and len(cur_n) >= 10:
+                return cur_n[:10] != inc_n
+            return cur_n != inc_n
 
         if tipo_norm == "contadores":
+            # 7 campos visibles de la tarjeta pública (Contadores):
+            # 1. Tarjeta profesional (no_tarjeta)
+            # 2. Fecha resolución de inscripción (fecha_resolucion)
+            # 3. Resolución de inscripción (resolucion)
+            # 4. Nombre completo (nombres, primer_apellido, segundo_apellido)
+            # 5. Cédula de ciudadanía (no_documento)
+            # 6. Institución de educación superior - IES (universidad)
+            # 7. Número de expediente (no_expd)
+            campos_publicos = {
+                "no_tarjeta",
+                "fecha_resolucion",
+                "resolucion",
+                "nombres",
+                "primer_apellido",
+                "segundo_apellido",
+                "no_documento",
+                "universidad",
+                "no_expd",
+            }
             campos_mapeo = [
+                "no_tarjeta",
+                "no_expd",
+                "no_documento",
                 "nombres",
                 "primer_apellido",
                 "segundo_apellido",
@@ -2139,18 +2281,28 @@ class TarjetasRepository:
                 "seccional",
                 "correo",
             ]
-            for col in campos_mapeo:
-                val = clean_val(data_jcc.get(col))
-                if val is not None:
-                    set_clauses.append(f"{col} = %s")
-                    params.append(val)
-
-            foto_val = clean_val(data_jcc.get("foto") or data_jcc.get("pdf"))
-            if foto_val is not None and len(foto_val) > 50:
-                set_clauses.append("foto = %s")
-                params.append(foto_val)
         else:
+            # 7 campos visibles de la tarjeta pública (Sociedades):
+            # 1. Número de registro (inscripcion)
+            # 2. Fecha resolución de inscripción (fecha_resolucion)
+            # 3. Número de expediente (no_expd)
+            # 4. Razón social (razon_social)
+            # 5. NIT (nit)
+            # 6. Tipo de registro (tipo_sociedad)
+            # 7. Resolución de inscripción (resolucion)
+            campos_publicos = {
+                "inscripcion",
+                "fecha_resolucion",
+                "no_expd",
+                "razon_social",
+                "nit",
+                "tipo_sociedad",
+                "resolucion",
+            }
             campos_mapeo = [
+                "inscripcion",
+                "no_expd",
+                "nit",
                 "razon_social",
                 "tipo_sociedad",
                 "correo",
@@ -2163,21 +2315,11 @@ class TarjetasRepository:
                 "tipo_solicitud",
                 "representante_legal",
             ]
-            for col in campos_mapeo:
-                val = clean_val(data_jcc.get(col))
-                if val is not None:
-                    set_clauses.append(f"{col} = %s")
-                    params.append(val)
-
-            foto_val = clean_val(data_jcc.get("foto") or data_jcc.get("pdf"))
-            if foto_val is not None and len(foto_val) > 50:
-                set_clauses.append("foto = %s")
-                params.append(foto_val)
 
         ahora_dt = datetime.now(COLOMBIA_TZ)
         fecha_sql = ahora_dt.strftime("%Y-%m-%d %H:%M:%S")
         fecha_ui = ahora_dt.strftime("%Y-%m-%d %H:%M")
-        usuario_limpio = (str(usuario).strip() if usuario else "admin") or "admin"
+        usuario_limpio = (str(usuario).strip() if usuario else ("Sistema Programado" if origen_norm == "AUTOMATICO" else "admin")) or "admin"
         ip_limpia = (str(ip).strip() if ip else "127.0.0.1") or "127.0.0.1"
 
         conn = await get_client_connection(client_id)
@@ -2185,19 +2327,102 @@ class TarjetasRepository:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute("START TRANSACTION")
                 try:
+                    await cursor.execute(
+                        f"SELECT * FROM {tabla} WHERE id = %s FOR UPDATE",
+                        (tarjeta_id,)
+                    )
+                    actual = await cursor.fetchone()
+                    if not actual:
+                        await cursor.execute("ROLLBACK")
+                        return {
+                            "tarjeta": None,
+                            "auditoria": None,
+                            "hubo_cambio": False,
+                            "hubo_cambio_publico": False,
+                            "campos_modificados": []
+                        }
+
+                    set_clauses: List[str] = []
+                    params: List[Any] = []
+                    campos_modificados: List[str] = []
+
+                    for col in campos_mapeo:
+                        if col == "no_documento":
+                            raw_val = data_jcc.get("raw_no_documento")
+                            val = clean_val(raw_val)
+                        elif col == "nit":
+                            raw_val = data_jcc.get("raw_nit")
+                            val = clean_val(raw_val)
+                        else:
+                            val = clean_val(data_jcc.get(col))
+
+                        if val is None:
+                            continue
+
+                        if col in INT_COLS:
+                            digits = "".join(c for c in val if c.isdigit())
+                            if not digits:
+                                continue
+                            val_to_save: Any = int(digits)
+                        else:
+                            val_to_save = val
+
+                        if values_differ(col, actual.get(col), str(val_to_save)):
+                            set_clauses.append(f"{col} = %s")
+                            params.append(val_to_save)
+                            campos_modificados.append(col)
+
+                    foto_val = clean_val(data_jcc.get("foto") or data_jcc.get("pdf"))
+                    if foto_val is not None and len(foto_val) > 50:
+                        actual_foto = clean_val(actual.get("foto")) or ""
+                        if foto_val != actual_foto:
+                            set_clauses.append("foto = %s")
+                            params.append(foto_val)
+                            campos_modificados.append("foto")
+
+                    hubo_cambio = len(campos_modificados) > 0
+                    hubo_cambio_publico = any(c in campos_publicos for c in campos_modificados)
+
                     if set_clauses:
                         update_sql = f"UPDATE {tabla} SET {', '.join(set_clauses)} WHERE id = %s"
                         await cursor.execute(update_sql, tuple(params + [tarjeta_id]))
 
-                    await cursor.execute(
-                        """
-                        INSERT INTO tn_tarjetavirtual_actualizaciones_historial
-                            (tarjeta_id, tipo_tarjeta, usuario, ip, fecha)
-                        VALUES (%s, %s, %s, %s, %s)
-                        """,
-                        (tarjeta_id, tipo_norm, usuario_limpio, ip_limpia, fecha_sql)
-                    )
-                    hist_id = cursor.lastrowid
+                    hist_id = None
+                    auditoria_resp = None
+                    debe_registrar_historial = (origen_norm == "MANUAL") or hubo_cambio
+
+                    if debe_registrar_historial:
+                        campos_json = json.dumps(campos_modificados, ensure_ascii=False) if campos_modificados else None
+                        await cursor.execute(
+                            """
+                            INSERT INTO tn_tarjetavirtual_actualizaciones_historial
+                                (tarjeta_id, tipo_tarjeta, origen, hubo_cambio_publico, campos_modificados, usuario, ip, fecha)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                tarjeta_id,
+                                tipo_norm,
+                                origen_norm,
+                                1 if hubo_cambio_publico else 0,
+                                campos_json,
+                                usuario_limpio,
+                                ip_limpia,
+                                fecha_sql
+                            )
+                        )
+                        hist_id = cursor.lastrowid
+                        auditoria_resp = {
+                            "id": hist_id,
+                            "tarjeta_id": tarjeta_id,
+                            "tipo_tarjeta": tipo_norm,
+                            "origen": origen_norm,
+                            "hubo_cambio_publico": hubo_cambio_publico,
+                            "campos_modificados": campos_modificados,
+                            "usuario": usuario_limpio,
+                            "ip": ip_limpia,
+                            "fecha": fecha_ui
+                        }
+
                     await cursor.execute("COMMIT")
                 except Exception:
                     await cursor.execute("ROLLBACK")
@@ -2206,14 +2431,407 @@ class TarjetasRepository:
                 tarjeta_actualizada = await self._query_single_tarjeta(cursor, "id", tarjeta_id, tipo_norm)
                 return {
                     "tarjeta": tarjeta_actualizada,
-                    "auditoria": {
-                        "id": hist_id,
-                        "tarjeta_id": tarjeta_id,
-                        "tipo_tarjeta": tipo_norm,
-                        "usuario": usuario_limpio,
-                        "ip": ip_limpia,
-                        "fecha": fecha_ui
-                    }
+                    "auditoria": auditoria_resp,
+                    "hubo_cambio": hubo_cambio,
+                    "hubo_cambio_publico": hubo_cambio_publico,
+                    "campos_modificados": campos_modificados
+                }
+        finally:
+            conn.close()
+
+    def _preparar_actualizacion_campos_jcc(
+        self,
+        tipo_norm: str,
+        actual: Dict[str, Any],
+        data_jcc: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Compara los campos actuales de BD contra los recibidos de MyJCC sin sobrescribir
+        con nulos ni vacíos, y evalúa si cambió al menos uno de los 7 campos visibles
+        de la tarjeta pública (HU Actualización automática de datos y aviso público).
+        """
+        def clean_val(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s if s != "" else None
+
+        DATE_COLS = {"fecha_resolucion", "fecha_grado"}
+        DATETIME_COLS = {"fecha_estado", "fecha_radicacion"}
+        INT_COLS = {"no_expd", "no_documento"}
+
+        def norm_for_compare(col: str, val: Any) -> str:
+            if val is None:
+                return ""
+            if hasattr(val, "strftime"):
+                if col in DATE_COLS:
+                    return val.strftime("%Y-%m-%d")
+                return val.strftime("%Y-%m-%d %H:%M:%S")
+            s = " ".join(str(val).strip().split())
+            if not s:
+                return ""
+            if col in DATE_COLS:
+                return s[:10]
+            if col in DATETIME_COLS:
+                if len(s) == 10:
+                    return s
+                return s[:19].replace("T", " ")
+            if col in INT_COLS:
+                digits = "".join(c for c in s if c.isdigit())
+                if digits:
+                    return str(int(digits))
+                return s
+            return s
+
+        def values_differ(col: str, current_val: Any, incoming_val: str) -> bool:
+            cur_n = norm_for_compare(col, current_val)
+            inc_n = norm_for_compare(col, incoming_val)
+            if not inc_n:
+                return False
+            if col in DATETIME_COLS and len(inc_n) == 10 and len(cur_n) >= 10:
+                return cur_n[:10] != inc_n
+            return cur_n != inc_n
+
+        if tipo_norm == "contadores":
+            campos_publicos = {
+                "no_tarjeta",
+                "fecha_resolucion",
+                "resolucion",
+                "nombres",
+                "primer_apellido",
+                "segundo_apellido",
+                "no_documento",
+                "universidad",
+                "no_expd",
+            }
+            campos_mapeo = [
+                "no_tarjeta",
+                "no_expd",
+                "no_documento",
+                "nombres",
+                "primer_apellido",
+                "segundo_apellido",
+                "tipo_documento",
+                "universidad",
+                "estado_contador",
+                "resolucion",
+                "fecha_estado",
+                "fecha_radicacion",
+                "fecha_resolucion",
+                "acta_jcc",
+                "fecha_grado",
+                "seccional",
+                "correo",
+            ]
+        else:
+            campos_publicos = {
+                "inscripcion",
+                "fecha_resolucion",
+                "no_expd",
+                "razon_social",
+                "nit",
+                "tipo_sociedad",
+                "resolucion",
+            }
+            campos_mapeo = [
+                "inscripcion",
+                "no_expd",
+                "nit",
+                "razon_social",
+                "tipo_sociedad",
+                "correo",
+                "fecha_radicacion",
+                "estado_sociedad",
+                "resolucion",
+                "fecha_resolucion",
+                "acta_jcc",
+                "estado_solicitud",
+                "tipo_solicitud",
+                "representante_legal",
+            ]
+
+        set_clauses: List[str] = []
+        params: List[Any] = []
+        campos_modificados: List[str] = []
+
+        for col in campos_mapeo:
+            if col == "no_documento":
+                raw_val = data_jcc.get("raw_no_documento") if data_jcc.get("raw_no_documento") is not None else data_jcc.get("no_documento")
+                val = clean_val(raw_val)
+            elif col == "nit":
+                raw_val = data_jcc.get("raw_nit") if data_jcc.get("raw_nit") is not None else data_jcc.get("nit")
+                val = clean_val(raw_val)
+            else:
+                val = clean_val(data_jcc.get(col))
+
+            if val is None:
+                continue
+
+            if col in INT_COLS:
+                digits = "".join(c for c in val if c.isdigit())
+                if not digits:
+                    continue
+                val_to_save: Any = int(digits)
+            else:
+                val_to_save = val
+
+            if values_differ(col, actual.get(col), str(val_to_save)):
+                set_clauses.append(f"{col} = %s")
+                params.append(val_to_save)
+                campos_modificados.append(col)
+
+        foto_val = clean_val(data_jcc.get("foto") or data_jcc.get("pdf"))
+        if foto_val is not None and len(foto_val) > 50:
+            actual_foto = clean_val(actual.get("foto")) or ""
+            if foto_val != actual_foto:
+                set_clauses.append("foto = %s")
+                params.append(foto_val)
+                campos_modificados.append("foto")
+
+        return {
+            "set_clauses": set_clauses,
+            "params": params,
+            "campos_modificados": campos_modificados,
+            "hubo_cambio": len(campos_modificados) > 0,
+            "hubo_cambio_publico": any(c in campos_publicos for c in campos_modificados),
+        }
+
+    def _limpiar_doc_busqueda(self, documento_o_nit: str, tipo_norm: str) -> str:
+        raw = str(documento_o_nit or "").strip()
+        if tipo_norm == "sociedades":
+            if "-" in raw:
+                raw = raw.split("-")[0].strip()
+            clean = "".join(c for c in raw if c.isalnum())
+            if len(clean) == 10 and clean.isdigit():
+                clean = clean[:9]
+            return clean
+        return "".join(c for c in raw if c.isalnum())
+
+    async def consultar_estado_elegibilidad_duplicado(
+        self,
+        documento_o_nit: str,
+        tipo_tarjeta: str = "contadores",
+        client_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        Verifica sin bloquear la fila si el titular existe en BD y cumple las condiciones
+        de la HU para transicionar de Primera vez a Duplicado (tipo_asociado='primeraVez' y estado='Activa').
+        """
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+        doc_limpio = self._limpiar_doc_busqueda(documento_o_nit, tipo_norm)
+        if not doc_limpio:
+            return {"encontrada": False, "elegible": False, "ya_es_duplicado": False}
+
+        conn = await get_client_connection(client_id)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                if tipo_norm == "sociedades":
+                    await cursor.execute(
+                        """
+                        SELECT id, nit, tipo_asociado, estado, fecha_emision
+                        FROM tn_tarjetavirtual_sociedades
+                        WHERE nit = %s OR SUBSTRING_INDEX(nit, '-', 1) = %s
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (str(documento_o_nit).strip(), doc_limpio)
+                    )
+                else:
+                    await cursor.execute(
+                        """
+                        SELECT id, no_documento, tipo_asociado, estado, fecha_emision
+                        FROM tn_tarjetavirtual_contadores
+                        WHERE no_documento = %s
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (doc_limpio,)
+                    )
+                row = await cursor.fetchone()
+                if not row:
+                    return {"encontrada": False, "elegible": False, "ya_es_duplicado": False}
+
+                tipo_actual = str(row.get("tipo_asociado") or "").strip().lower()
+                estado_actual = str(row.get("estado") or "").strip().lower()
+                return {
+                    "encontrada": True,
+                    "tarjeta_id": row["id"],
+                    "tipo_actual": row.get("tipo_asociado"),
+                    "estado_actual": row.get("estado"),
+                    "elegible": (tipo_actual == "primeravez" and estado_actual == "activa"),
+                    "ya_es_duplicado": (tipo_actual == "duplicado"),
+                }
+        finally:
+            conn.close()
+
+    async def actualizar_primera_vez_a_duplicado(
+        self,
+        documento_o_nit: str,
+        tipo_tarjeta: str,
+        data_jcc: Dict[str, Any],
+        usuario: str = "Sistema Programado",
+        ip: Optional[str] = "127.0.0.1",
+        client_id: Optional[int] = None,
+        origen: str = "AUTOMATICO",
+        fecha_obtencion: Optional[datetime] = None
+    ) -> Dict[str, Any]:
+        """
+        HU Actualización de Primera vez a Duplicado desde MyJCC:
+        En una única transacción atómica (SELECT ... FOR UPDATE):
+        1. Busca la tarjeta por documento (contadores) o NIT (sociedades).
+        2. Valida que tipo_asociado == 'primeraVez' y estado == 'Activa'.
+           - Si ya es 'duplicado', conserva las fechas existentes (idempotente) sin duplicar entradas.
+           - Si no está 'Activa' o no es 'primeraVez', conserva el registro intacto.
+        3. Actualiza tipo_asociado = 'duplicado' y los campos recibidos de MyJCC aplicando las
+           reglas de la HU de actualización automática y aviso público permanente.
+        4. Registra en tn_tarjetavirtual_tipos_historial (INSERT IGNORE):
+           - primeraVez con la fecha_emision original.
+           - duplicado con la fecha en que se obtuvo desde MyJCC.
+        5. Hace COMMIT solo si todo se guardó correctamente; ante cualquier error hace ROLLBACK
+           para evitar confirmar cambiarEstado=true a MyJCC.
+        """
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+        tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
+        doc_limpio = self._limpiar_doc_busqueda(documento_o_nit, tipo_norm)
+        origen_norm = "AUTOMATICO" if str(origen or "").strip().upper() in ("AUTOMATICO", "CRON", "PROGRAMADO") else "MANUAL"
+
+        if not doc_limpio:
+            return {"encontrada": False, "actualizado": False, "motivo": "documento_invalido"}
+
+        ahora_dt = fecha_obtencion or datetime.now(COLOMBIA_TZ)
+        fecha_sql = ahora_dt.strftime("%Y-%m-%d %H:%M:%S")
+        usuario_limpio = (str(usuario).strip() if usuario else ("Sistema Programado" if origen_norm == "AUTOMATICO" else "admin")) or "admin"
+        ip_limpia = (str(ip).strip() if ip else "127.0.0.1") or "127.0.0.1"
+
+        conn = await get_client_connection(client_id)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute("START TRANSACTION")
+                try:
+                    if tipo_norm == "sociedades":
+                        await cursor.execute(
+                            """
+                            SELECT * FROM tn_tarjetavirtual_sociedades
+                            WHERE nit = %s OR SUBSTRING_INDEX(nit, '-', 1) = %s
+                            ORDER BY id DESC
+                            LIMIT 1
+                            FOR UPDATE
+                            """,
+                            (str(documento_o_nit).strip(), doc_limpio)
+                        )
+                    else:
+                        await cursor.execute(
+                            """
+                            SELECT * FROM tn_tarjetavirtual_contadores
+                            WHERE no_documento = %s
+                            ORDER BY id DESC
+                            LIMIT 1
+                            FOR UPDATE
+                            """,
+                            (doc_limpio,)
+                        )
+                    actual = await cursor.fetchone()
+                    if not actual:
+                        await cursor.execute("ROLLBACK")
+                        return {"encontrada": False, "actualizado": False, "motivo": "no_existe"}
+
+                    tarjeta_id = actual["id"]
+                    tipo_actual = str(actual.get("tipo_asociado") or "").strip().lower()
+                    estado_actual = str(actual.get("estado") or "").strip().lower()
+
+                    if tipo_actual == "duplicado":
+                        await cursor.execute("ROLLBACK")
+                        return {
+                            "encontrada": True,
+                            "tarjeta_id": tarjeta_id,
+                            "actualizado": False,
+                            "ya_es_duplicado": True,
+                            "estado_actual": actual.get("estado"),
+                            "tipo_actual": actual.get("tipo_asociado"),
+                            "motivo": "ya_es_duplicado"
+                        }
+
+                    if tipo_actual != "primeravez" or estado_actual != "activa":
+                        await cursor.execute("ROLLBACK")
+                        return {
+                            "encontrada": True,
+                            "tarjeta_id": tarjeta_id,
+                            "actualizado": False,
+                            "ya_es_duplicado": False,
+                            "estado_actual": actual.get("estado"),
+                            "tipo_actual": actual.get("tipo_asociado"),
+                            "motivo": "no_cumple_condicion"
+                        }
+
+                    diff = self._preparar_actualizacion_campos_jcc(tipo_norm, actual, data_jcc)
+                    set_clauses = ["tipo_asociado = %s"] + diff["set_clauses"]
+                    params: List[Any] = ["duplicado"] + diff["params"]
+
+                    update_sql = f"UPDATE {tabla} SET {', '.join(set_clauses)} WHERE id = %s"
+                    await cursor.execute(update_sql, tuple(params + [tarjeta_id]))
+
+                    if diff["hubo_cambio"]:
+                        campos_json = json.dumps(diff["campos_modificados"], ensure_ascii=False)
+                        await cursor.execute(
+                            """
+                            INSERT INTO tn_tarjetavirtual_actualizaciones_historial
+                                (tarjeta_id, tipo_tarjeta, origen, hubo_cambio_publico, campos_modificados, usuario, ip, fecha)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                tarjeta_id,
+                                tipo_norm,
+                                origen_norm,
+                                1 if diff["hubo_cambio_publico"] else 0,
+                                campos_json,
+                                usuario_limpio,
+                                ip_limpia,
+                                fecha_sql
+                            )
+                        )
+
+                    fecha_emision_raw = actual.get("fecha_emision")
+                    if hasattr(fecha_emision_raw, "strftime"):
+                        fecha_primera_vez_sql = fecha_emision_raw.strftime("%Y-%m-%d %H:%M:%S")
+                    elif fecha_emision_raw:
+                        fecha_primera_vez_sql = str(fecha_emision_raw).strip()[:19].replace("T", " ")
+                    else:
+                        fecha_primera_vez_sql = fecha_sql
+
+                    # Conservar entrada original de Primera vez (sin sobrescribir si ya existía)
+                    await cursor.execute(
+                        """
+                        INSERT IGNORE INTO tn_tarjetavirtual_tipos_historial
+                            (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen)
+                        VALUES (%s, %s, 'primeraVez', %s, 'EMISION')
+                        """,
+                        (tarjeta_id, tipo_norm, fecha_primera_vez_sql)
+                    )
+
+                    # Registrar entrada de Duplicado con la fecha en que se obtuvo desde MyJCC (idempotente)
+                    await cursor.execute(
+                        """
+                        INSERT IGNORE INTO tn_tarjetavirtual_tipos_historial
+                            (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen)
+                        VALUES (%s, %s, 'duplicado', %s, %s)
+                        """,
+                        (tarjeta_id, tipo_norm, fecha_sql, origen_norm)
+                    )
+
+                    await cursor.execute("COMMIT")
+                except Exception:
+                    await cursor.execute("ROLLBACK")
+                    raise
+
+                return {
+                    "encontrada": True,
+                    "tarjeta_id": tarjeta_id,
+                    "actualizado": True,
+                    "ya_es_duplicado": False,
+                    "hubo_cambio_datos": diff["hubo_cambio"],
+                    "hubo_cambio_publico": diff["hubo_cambio_publico"],
+                    "campos_modificados": diff["campos_modificados"],
+                    "motivo": "actualizado_a_duplicado"
                 }
         finally:
             conn.close()
@@ -2802,7 +3420,7 @@ class TarjetasRepository:
     async def get_queue_config(self, client_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         conn = await get_client_connection(client_id)
         try:
-            cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+            cid = client_id or DEFAULT_CLIENT_ID
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 query = "SELECT * FROM tn_tarjetavirtual_config_colas WHERE client_id = %s"
                 await cursor.execute(query, (cid,))
@@ -2813,7 +3431,7 @@ class TarjetasRepository:
     async def save_queue_config(self, client_id: Optional[int], config_data: Dict[str, Any]) -> Dict[str, Any]:
         conn = await get_client_connection(client_id)
         try:
-            cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+            cid = client_id or DEFAULT_CLIENT_ID
             async with conn.cursor() as cursor:
                 query = """
                     INSERT INTO tn_tarjetavirtual_config_colas (
@@ -2874,7 +3492,7 @@ class TarjetasRepository:
     ) -> Dict[str, Any]:
         conn = await get_client_connection(client_id)
         try:
-            cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+            cid = client_id or DEFAULT_CLIENT_ID
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 where_clauses = ["client_id = %s"]
                 params: List[Any] = [cid]
@@ -2921,7 +3539,7 @@ class TarjetasRepository:
     async def get_queue_metrics(self, client_id: Optional[int] = None) -> Dict[str, Any]:
         conn = await get_client_connection(client_id)
         try:
-            cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+            cid = client_id or DEFAULT_CLIENT_ID
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute(
                     """
@@ -2966,7 +3584,7 @@ class TarjetasRepository:
             conn.close()
 
     async def create_sincronizacion_log(self, data: Dict[str, Any], client_id: Optional[int] = None) -> int:
-        cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+        cid = client_id or DEFAULT_CLIENT_ID
         conn = await get_client_connection(cid)
         try:
             duracion_ms = int(data.get("duracion_ms", 0))

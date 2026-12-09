@@ -4,12 +4,8 @@ import logging
 from datetime import datetime, date
 from typing import Dict, Any, Optional, Tuple
 from fastapi import HTTPException, status
-from app.constants import (
-    CAMERCLOUD_ENABLED,
-    CAMERCLOUD_FALLBACK_UNSIGNED,
-    CARD_SECURITY_SALT,
-    PUBLIC_CERT_VERIFY_BASE_URL,
-)
+from app.constants import CARD_SECURITY_SALT
+from app.core.db_config import get_camercloud_config, get_public_cert_verify_url
 from app.repositories.certificados_repository import CertificadosRepository
 from app.services.camercloud_signature_service import (
     CamercloudError,
@@ -120,7 +116,8 @@ class CertificadosService:
         if pdf_almacenado:
             return pdf_almacenado, "ALMACENADO", sig_code
 
-        if sig_code and CAMERCLOUD_ENABLED:
+        cc_cfg = await get_camercloud_config(client_id=client_id)
+        if sig_code and cc_cfg["enabled"]:
             try:
                 pdf_descargado = await self.camercloud_service.descargar_pdf_firmado(sig_code)
                 if pdf_descargado:
@@ -167,7 +164,8 @@ class CertificadosService:
                         "firmado_camercloud": bool(sig_existente),
                         "pdf_bytes": pdf_existente,
                     }
-                if sig_existente and CAMERCLOUD_ENABLED:
+                cc_cfg_rec = await get_camercloud_config(client_id=client_id)
+                if sig_existente and cc_cfg_rec["enabled"]:
                     try:
                         pdf_recuperado = await self.camercloud_service.descargar_pdf_firmado(sig_existente)
                         if pdf_recuperado:
@@ -213,7 +211,8 @@ class CertificadosService:
             hashlib.sha256,
         ).hexdigest()[:32]
         data["token_verificacion"] = token_verificacion
-        data["qr_url"] = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verificacion}"
+        cert_verify_base_url = await get_public_cert_verify_url(client_id=client_id)
+        data["qr_url"] = f"{cert_verify_base_url.rstrip('/')}/{token_verificacion}"
 
         raw_pdf_bytes = self.pdf_service.generar_pdf(data)
         pdf_bytes = raw_pdf_bytes
@@ -222,7 +221,8 @@ class CertificadosService:
         fecha_firma: Optional[str] = None
         firmado_camercloud = False
 
-        if CAMERCLOUD_ENABLED:
+        cc_cfg = await get_camercloud_config(client_id=client_id)
+        if cc_cfg["enabled"]:
             try:
                 firma_res = await self.camercloud_service.firmar_pdf_desatendida(
                     pdf_bytes=raw_pdf_bytes,
@@ -235,7 +235,7 @@ class CertificadosService:
                 fecha_firma = firma_res.get("fecha_firma")
                 firmado_camercloud = True
             except (CamercloudNoCertificateError, CamercloudError) as e_cc:
-                if CAMERCLOUD_FALLBACK_UNSIGNED:
+                if cc_cfg["fallback_unsigned"]:
                     logger.warning(
                         "[CertificadosService] CamerCloud no pudo firmar %s (fallback habilitado): %s",
                         n_cert,
@@ -247,7 +247,7 @@ class CertificadosService:
                         detail=f"Error al certificar el PDF con CamerCloud: {e_cc}",
                     )
             except Exception as e_cc:
-                if CAMERCLOUD_FALLBACK_UNSIGNED:
+                if cc_cfg["fallback_unsigned"]:
                     logger.warning(
                         "[CertificadosService] Error inesperado CamerCloud para %s (fallback habilitado): %s",
                         n_cert,

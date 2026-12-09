@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Request, Response, Query, HTTPException, Path, Body, Form, File, UploadFile, BackgroundTasks, status
 from urllib.parse import urlsplit
 from typing import List, Dict, Any, Optional
+from app.constants import DEFAULT_CLIENT_ID
 from app.services.tarjetas_service import TarjetasService
 from app.utils.image_utils import ImageUtils
 from app.core.permissions import AuthContext, PERMISSIONS, get_auth_context, require_permission
@@ -371,7 +372,19 @@ async def create_branding_credentials(
     patron_base64 = await ImageUtils.upload_to_base64(patron)
     logo_imp_b64 = await ImageUtils.upload_to_base64(logo_impresion) if logo_impresion else logo_impresion_base64
     patron_imp_b64 = await ImageUtils.upload_to_base64(patron_impresion) if patron_impresion else patron_impresion_base64
-    firma_base64 = await ImageUtils.upload_to_base64(firma_director) if firma_director else firma_director_base64
+    if firma_director:
+        firma_base64 = await ImageUtils.upload_to_base64(
+            firma_director,
+            allowed_extensions={".png"},
+            allowed_content_types={"image/png"},
+        )
+    elif firma_director_base64:
+        try:
+            firma_base64 = ImageUtils.validate_png_base64(firma_director_base64)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+    else:
+        firma_base64 = None
 
     data = BrandingCredentialsCreateSchema(
         idCliente=idCliente,
@@ -740,7 +753,7 @@ async def emision_masiva(
     from app.repositories.tarjetas_repository import TarjetasRepository
     import os
 
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     docs = [str(d).strip() for d in payload.identificaciones if str(d).strip()]
     if not docs:
         raise HTTPException(status_code=400, detail="La lista de identificaciones no contiene registros válidos.")
@@ -842,7 +855,7 @@ async def get_estado_lote(
 ):
     from app.repositories.tarjetas_repository import TarjetasRepository
     import os
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     repo = TarjetasRepository()
     lote = await repo.get_emision_lote(lote_id, cid)
     if not lote:

@@ -120,5 +120,70 @@ ALTER TABLE `tn_tarjetavirtual_certificados_expedidos`
 ALTER TABLE `tn_tarjetavirtual_configuracion_institucional`
   ADD COLUMN IF NOT EXISTS `codigo_certificado_firma` TEXT NULL DEFAULT NULL AFTER `firma_director`;
 
+-- [2026-12-04] Centralización de configuraciones por dominio en tn_tarjetavirtual_config
+-- Nota: Ajustar DOMINIO según el entorno (local: https://local-jcc.nexura.com.co | preprod: https://preproduccion9-jcc.nexura.com.co)
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'DOMINIO', 'https://preproduccion9-jcc.nexura.com.co', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'DOMINIO'
+);
+
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'JCC_API_CONFIG', '{"use_php_vpn_bridge":true,"official_api_url":"https://apitarjetas.jcc.gov.co"}', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'JCC_API_CONFIG'
+);
+
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'OTP_CONFIG', '{"base_url":"https://preproduccion-microservicios.nexura.com","auth_name":"otpjcc","time_validate":5,"blocking_attempts":10,"simulation_mode":false}', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'OTP_CONFIG'
+);
+
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'AUTH_CONFIG', '{"module_name":"TarjetasDigitales","cache_ttl_seconds":60}', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'AUTH_CONFIG'
+);
+
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'CAMERCLOUD_CONFIG', '{"enabled":true,"base_url":"https://camercloud.camerfirma.com/fortress","client_id":"CAMERFIRMACOLOMBIACAMERCLOUD","redirect_uri":"*","timeout_seconds":30,"fallback_unsigned":true}', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'CAMERCLOUD_CONFIG'
+);
+
+INSERT INTO `tn_tarjetavirtual_config` (`variable`, `valor`, `activo`)
+SELECT 'CERTIFICADOS_CONFIG', '{"allow_expired_download":true,"vigencia_meses":3,"require_onac_signature":false}', 1
+FROM DUAL
+WHERE NOT EXISTS (
+  SELECT 1 FROM `tn_tarjetavirtual_config` WHERE `variable` = 'CERTIFICADOS_CONFIG'
+);
+
+-- [2026-12-08] HU Actualización automática de datos y aviso público: columnas de origen, bandera de cambio público y campos modificados en historial de actualizaciones
+ALTER TABLE `tn_tarjetavirtual_actualizaciones_historial`
+  ADD COLUMN IF NOT EXISTS `origen` VARCHAR(20) NOT NULL DEFAULT 'MANUAL' AFTER `tipo_tarjeta`,
+  ADD COLUMN IF NOT EXISTS `hubo_cambio_publico` TINYINT(1) NOT NULL DEFAULT 0 AFTER `origen`,
+  ADD COLUMN IF NOT EXISTS `campos_modificados` LONGTEXT NULL DEFAULT NULL AFTER `hubo_cambio_publico`,
+  ADD KEY IF NOT EXISTS `idx_act_hist_publico` (`tarjeta_id`, `tipo_tarjeta`, `hubo_cambio_publico`);
+
+-- [2026-12-08] HU Actualización de Primera vez a Duplicado desde MyJCC: tabla de historial de tipo por tarjeta
+CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_tipos_historial` (
+  `id` INT(11) NOT NULL AUTO_INCREMENT,
+  `tarjeta_id` INT(11) NOT NULL,
+  `tipo_tarjeta` ENUM('contadores','sociedades') NOT NULL DEFAULT 'contadores',
+  `tipo_asociado` VARCHAR(50) NOT NULL,
+  `fecha` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `origen` VARCHAR(30) NOT NULL DEFAULT 'MYJCC',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_tipo_hist_tarjeta` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`),
+  KEY `idx_tipo_hist_fecha` (`tarjeta_id`, `tipo_tarjeta`, `fecha`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
 
 
