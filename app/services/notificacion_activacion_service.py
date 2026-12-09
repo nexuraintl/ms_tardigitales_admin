@@ -4,8 +4,8 @@ import base64
 import socket
 import qrcode
 import httpx
-from typing import Dict, Any
-from app.constants import PREPROD_PHP_BRIDGE_URL
+from typing import Dict, Any, Optional, Tuple
+from app.core.db_config import get_php_bridge_url
 
 logger = logging.getLogger("notificacion_activacion")
 
@@ -29,26 +29,23 @@ def generar_qr_base64(hash_sha256: str) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def resolver_url_puente_nx9() -> str:
+async def resolver_url_puente_nx9(client_id: Optional[int] = None) -> Tuple[str, Optional[str]]:
     """
-    Resuelve la URL base del puente de TarjetasDigitales en NX9, adaptándose
-    tanto dentro de contenedores Docker (host.docker.internal) como en ejecuciones
+    Resuelve la URL base del puente de TarjetasDigitales en NX9 desde `tn_tarjetavirtual_config` (`DOMINIO`),
+    adaptándose tanto dentro de contenedores Docker (host.docker.internal) como en ejecuciones
     locales directas de Windows/Laragon (127.0.0.1).
     """
-    bridge_base = PREPROD_PHP_BRIDGE_URL.rstrip("/")
+    bridge_base, host_header = await get_php_bridge_url(client_id=client_id)
     if "host.docker.internal" in bridge_base:
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.5)
-            s.connect(("host.docker.internal", 9090))
+            s.connect(("host.docker.internal", 80))
             s.close()
         except Exception:
-            bridge_base = bridge_base.replace("host.docker.internal:9090", "127.0.0.1").replace("host.docker.internal", "127.0.0.1")
+            bridge_base = bridge_base.replace("host.docker.internal", "127.0.0.1")
 
-    if not bridge_base.endswith("/api/TarjetasDigitales"):
-        bridge_base = f"{bridge_base}/api/TarjetasDigitales"
-
-    return bridge_base
+    return bridge_base, host_header
 
 
 async def despachar_correo_activacion(
@@ -70,7 +67,7 @@ async def despachar_correo_activacion(
         return {"status": "omitted", "reason": "empty_hash"}
 
     qr_base64 = generar_qr_base64(hash_sha256)
-    bridge_base = resolver_url_puente_nx9()
+    bridge_base, host_header = await resolver_url_puente_nx9()
     url_enviar_activacion = f"{bridge_base}/enviarActivacion"
 
     headers_bridge = {
@@ -78,8 +75,8 @@ async def despachar_correo_activacion(
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     }
-    if any(k in url_enviar_activacion for k in ("host.docker.internal", "localhost", "127.0.0.1")):
-        headers_bridge["Host"] = "local-jcc.nexura.com.co"
+    if host_header:
+        headers_bridge["Host"] = host_header
 
     payload = {
         "correo": correo.strip(),
@@ -127,7 +124,7 @@ async def despachar_correo_constancia_activacion(
         return {"status": "omitted", "reason": "empty_pdf"}
 
     pdf_base64 = base64.b64encode(pdf_bytes).decode("ascii")
-    bridge_base = resolver_url_puente_nx9()
+    bridge_base, host_header = await resolver_url_puente_nx9()
     url_enviar = f"{bridge_base}/enviarConstanciaActivacion"
 
     headers_bridge = {
@@ -135,8 +132,8 @@ async def despachar_correo_constancia_activacion(
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
     }
-    if any(k in url_enviar for k in ("host.docker.internal", "localhost", "127.0.0.1")):
-        headers_bridge["Host"] = "local-jcc.nexura.com.co"
+    if host_header:
+        headers_bridge["Host"] = host_header
 
     payload = {
         "correo": correo.strip(),

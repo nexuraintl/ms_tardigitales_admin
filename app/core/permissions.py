@@ -1,3 +1,4 @@
+import os
 import time
 import hashlib
 from dataclasses import dataclass, field
@@ -5,13 +6,8 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple, Literal
 import httpx
 from fastapi import Depends, Request, status
 
-from app.constants import (
-    APP_ENV,
-    AUTH_CACHE_TTL_SECONDS,
-    AUTH_CLIENT_ID,
-    AUTH_CORE_BASE_URL,
-    AUTH_MODULE_NAME,
-)
+from app.constants import APP_ENV, AUTH_CLIENT_ID
+from app.core.db_config import get_auth_config, get_dominio
 from app.core.exceptions import PipelineException
 
 
@@ -221,21 +217,6 @@ def _extract_nexura_sid(request: Request) -> Optional[str]:
     return None
 
 
-def _is_local_unmounted_request(request: Request, nexura_sid: Optional[str]) -> bool:
-    """
-    Si el entorno es local y no viene cookie nexuraSID (porque /apig/core aún no está
-    montado en el gateway local), permite operar con el contexto local de desarrollo.
-    """
-    if nexura_sid:
-        return False
-    if APP_ENV == "local":
-        return True
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").lower()
-    if any(h in host for h in ("localhost", "127.0.0.1", "local-jcc.nexura.com.co", "host.docker.internal")):
-        return True
-    return False
-
-
 def _extract_gateway_auth(request: Request) -> str:
     """Prioriza X-Forwarded-Authorization (GCP API Gateway) sobre Authorization."""
     return (
@@ -252,15 +233,6 @@ async def get_auth_context(request: Request) -> AuthContext:
     """
     nexura_sid = _extract_nexura_sid(request)
     auth_header = _extract_gateway_auth(request)
-
-    if _is_local_unmounted_request(request, nexura_sid):
-        return AuthContext(
-            authenticated=True,
-            uid=111,
-            user={"id": 111, "nombre": "Fabian Vargas", "login": "fvargas", "email": "fvargas@nexura.com"},
-            modules={AUTH_MODULE_NAME: {"display": "Tarjetas Digitales"}},
-            raw_permissions=set(ALL_MODULE_PERMISSIONS),
-        )
 
     if not nexura_sid:
         raise PipelineException(
@@ -282,7 +254,16 @@ async def get_auth_context(request: Request) -> AuthContext:
     if auth_header:
         headers["Authorization"] = auth_header
 
-    session_url = f"{AUTH_CORE_BASE_URL}/apig/core/auth/session"
+    local_auth_base = (
+        os.getenv("AUTH_CORE_BASE_URL", "").strip().rstrip("/")
+        if APP_ENV in ("local", "development")
+        else ""
+    )
+    auth_core_base_url = local_auth_base or await get_dominio()
+    auth_cfg = await get_auth_config()
+    auth_module_name = auth_cfg["module_name"]
+    auth_cache_ttl = auth_cfg["cache_ttl_seconds"]
+    session_url = f"{auth_core_base_url}/apig/core/auth/session"
     try:
         async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
             session_resp = await client.get(session_url, headers=headers)
@@ -311,21 +292,21 @@ async def get_auth_context(request: Request) -> AuthContext:
 
             modules = session_data.get("modules") or {}
             if isinstance(modules, dict) and len(modules) > 0:
-                has_module = any(k.lower() == AUTH_MODULE_NAME.lower() for k in modules.keys())
+                has_module = any(k.lower() == auth_module_name.lower() for k in modules.keys())
                 if not has_module:
                     raise PipelineException(
                         etapa="PERMISO_DENEGADO",
-                        mensaje=f"El usuario no tiene acceso autorizado al módulo {AUTH_MODULE_NAME}.",
+                        mensaje=f"El usuario no tiene acceso autorizado al módulo {auth_module_name}.",
                         status_code=status.HTTP_403_FORBIDDEN,
                     )
 
-            perms_url = f"{AUTH_CORE_BASE_URL}/apig/core/auth/permissions"
+            perms_url = f"{auth_core_base_url}/apig/core/auth/permissions"
             perms_resp = await client.get(
                 perms_url,
                 params={
                     "client_id": AUTH_CLIENT_ID,
                     "uid": int(uid),
-                    "modulo": AUTH_MODULE_NAME,
+                    "modulo": auth_module_name,
                 },
                 headers=headers,
             )
@@ -344,7 +325,7 @@ async def get_auth_context(request: Request) -> AuthContext:
                 modules=modules if isinstance(modules, dict) else {},
                 raw_permissions=set(perms_list),
             )
-            _AUTH_CONTEXT_CACHE[cache_key] = (now + AUTH_CACHE_TTL_SECONDS, ctx)
+            _AUTH_CONTEXT_CACHE[cache_key] = (now + auth_cache_ttl, ctx)
             return ctx
 
     except PipelineException:

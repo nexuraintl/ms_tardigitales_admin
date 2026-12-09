@@ -22,9 +22,11 @@ from app.schemas.tarjetas_schema import (
 )
 from app.integrations.jcc_client import JccClient
 from app.services.auditoria_service import AuditoriaService
+from app.services.emision_engine_service import EmisionEngineService
 from app.constants import TipoTarjeta
 from app.core.crypto import mask_secret
 from app.core.exceptions import PipelineException
+from app.utils.image_utils import ImageUtils
 
 class TarjetasService:
 
@@ -32,6 +34,7 @@ class TarjetasService:
         self.repository = TarjetasRepository()
         self.jcc_client = JccClient()
         self.auditoria = AuditoriaService(self.repository)
+        self.engine = EmisionEngineService(self.repository, self.jcc_client)
 
     async def consult_registry(
         self,
@@ -71,28 +74,36 @@ class TarjetasService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-        if not result or not result.get("encontrado") or not result.get("data"):
-            # Respaldo: Buscar si existe en la base de datos local
-            try:
-                local_search = await self.repository.get_all(
-                    tipo_tarjeta=tipo_tarjeta,
-                    client_id=client_id,
-                    texto=documento,
-                    page=1,
-                    page_size=5
-                )
-                if local_search and local_search.get("data"):
-                    local_match = local_search["data"][0]
-                    return {
-                        "status": "success",
-                        "data": local_match
-                    }
-            except Exception as e_local:
-                print(f"[TarjetasService] Fallback local search error: {e_local}")
+        if not result:
+            raise PipelineException(
+                etapa="CONSULTA_API_JCC",
+                mensaje="No se recibió respuesta desde la API de la JCC por VPN.",
+                cliente_id=client_id,
+                contexto=f"documento={documento}, tipo_tarjeta={tipo_tarjeta}, tipo={tipo}",
+                status_code=status.HTTP_502_BAD_GATEWAY
+            )
 
+        if result.get("es_error_conexion"):
+            err_msg = str(result.get("error") or "Error de conexión o tiempo de espera agotado con la API de la JCC.")
+            is_timeout = "timeout" in err_msg.lower() or "timed out" in err_msg.lower()
+            raise PipelineException(
+                etapa="CONSULTA_API_JCC",
+                mensaje=(
+                    "La consulta a la API de la JCC por VPN excedió el tiempo de espera. Intente nuevamente."
+                    if is_timeout
+                    else "No fue posible establecer comunicación con la API de la JCC por VPN."
+                ),
+                detalle_tecnico=err_msg,
+                cliente_id=client_id,
+                contexto=f"documento={documento}, tipo_tarjeta={tipo_tarjeta}, tipo={tipo}",
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT if is_timeout else status.HTTP_502_BAD_GATEWAY
+            )
+
+        if not result.get("encontrado") or not result.get("data"):
             raise PipelineException(
                 etapa="CONSULTA_API_JCC",
                 mensaje="No se encontró ningún registro oficial para el documento especificado en la JCC.",
+                detalle_tecnico=str(result.get("error")) if result.get("error") else None,
                 cliente_id=client_id,
                 status_code=status.HTTP_404_NOT_FOUND
             )
@@ -520,6 +531,56 @@ class TarjetasService:
             )
 
         if existe_contador:
+            if str(tipo_asociado_key or "").strip().lower() == "duplicado":
+                try:
+                    res_dup = await self.engine.procesar_duplicado_existente(
+                        documento_o_nit=str(no_documento or documento),
+                        tipo_tarjeta="contadores",
+                        item_jcc=item,
+                        client_id=client_id,
+                        usuario="admin",
+                        ip="127.0.0.1",
+                        origen="MANUAL"
+                    )
+                except Exception as dup_err:
+                    print(f"[TarjetasService] Error actualizando contador a duplicado: {dup_err}")
+                    raise PipelineException(
+                        etapa="TABLA_PRINCIPAL",
+                        mensaje="Error al guardar la actualización de Primera vez a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        detalle_tecnico=str(dup_err),
+                        cliente_id=client_id,
+                        tabla_afectada="tn_tarjetavirtual_contadores",
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+                    )
+
+                if res_dup.get("actualizado"):
+                    return {
+                        "status": "success",
+                        "id": res_dup.get("tarjeta_id"),
+                        "actualizado_duplicado": True,
+                        "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
+                        "message": "Registro de contador actualizado de Primera vez a Duplicado exitosamente."
+                    }
+
+                if res_dup.get("ya_es_duplicado"):
+                    raise PipelineException(
+                        etapa="CHECK_EXISTENCIA",
+                        mensaje=f"El contador con número documento {no_documento} ya fue actualizado a Duplicado previamente.",
+                        cliente_id=client_id,
+                        tabla_afectada="tn_tarjetavirtual_contadores",
+                        status_code=status.HTTP_409_CONFLICT
+                    )
+
+                estado_act = res_dup.get("estado_actual") or "desconocido"
+                tipo_act = res_dup.get("tipo_actual") or "desconocido"
+                raise PipelineException(
+                    etapa="CHECK_EXISTENCIA",
+                    mensaje=f"El contador con número documento {no_documento} ya está registrado ({tipo_act}, estado: {estado_act}). Para actualizar a Duplicado la tarjeta debe ser Primera vez y estar en estado Activa.",
+                    cliente_id=client_id,
+                    tabla_afectada="tn_tarjetavirtual_contadores",
+                    status_code=status.HTTP_409_CONFLICT
+                )
+
             raise PipelineException(
                 etapa="CHECK_EXISTENCIA",
                 mensaje=f"El contador con número documento {no_documento} ya está registrado previamente.",
@@ -625,6 +686,56 @@ class TarjetasService:
             )
 
         if existe_sociedad:
+            if str(tipo_asociado_key or "").strip().lower() == "duplicado":
+                try:
+                    res_dup = await self.engine.procesar_duplicado_existente(
+                        documento_o_nit=str(nit or documento),
+                        tipo_tarjeta="sociedades",
+                        item_jcc=item,
+                        client_id=client_id,
+                        usuario="admin",
+                        ip="127.0.0.1",
+                        origen="MANUAL"
+                    )
+                except Exception as dup_err:
+                    print(f"[TarjetasService] Error actualizando sociedad a duplicado: {dup_err}")
+                    raise PipelineException(
+                        etapa="TABLA_PRINCIPAL",
+                        mensaje="Error al guardar la actualización de Primera vez a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        detalle_tecnico=str(dup_err),
+                        cliente_id=client_id,
+                        tabla_afectada="tn_tarjetavirtual_sociedades",
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+                    )
+
+                if res_dup.get("actualizado"):
+                    return {
+                        "status": "success",
+                        "id": res_dup.get("tarjeta_id"),
+                        "actualizado_duplicado": True,
+                        "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
+                        "message": "Registro de sociedad actualizado de Primera vez a Duplicado exitosamente."
+                    }
+
+                if res_dup.get("ya_es_duplicado"):
+                    raise PipelineException(
+                        etapa="CHECK_EXISTENCIA",
+                        mensaje=f"La sociedad con NIT {nit} ya fue actualizada a Duplicado previamente.",
+                        cliente_id=client_id,
+                        tabla_afectada="tn_tarjetavirtual_sociedades",
+                        status_code=status.HTTP_409_CONFLICT
+                    )
+
+                estado_act = res_dup.get("estado_actual") or "desconocido"
+                tipo_act = res_dup.get("tipo_actual") or "desconocido"
+                raise PipelineException(
+                    etapa="CHECK_EXISTENCIA",
+                    mensaje=f"La sociedad con NIT {nit} ya está registrada ({tipo_act}, estado: {estado_act}). Para actualizar a Duplicado la tarjeta debe ser Primera vez y estar en estado Activa.",
+                    cliente_id=client_id,
+                    tabla_afectada="tn_tarjetavirtual_sociedades",
+                    status_code=status.HTTP_409_CONFLICT
+                )
+
             raise PipelineException(
                 etapa="CHECK_EXISTENCIA",
                 mensaje=f"La sociedad con NIT {nit} ya está registrada previamente.",
@@ -1219,14 +1330,18 @@ class TarjetasService:
             data_jcc=item_jcc,
             usuario=usuario,
             ip=ip,
-            client_id=client_id
+            client_id=client_id,
+            origen="MANUAL"
         )
 
         return {
             "status": "success",
             "message": "Datos personales actualizados correctamente con la información de MYJCC.",
             "data": res_upd["tarjeta"],
-            "auditoria": res_upd["auditoria"]
+            "auditoria": res_upd["auditoria"],
+            "hubo_cambio": res_upd["hubo_cambio"],
+            "hubo_cambio_publico": res_upd["hubo_cambio_publico"],
+            "campos_modificados": res_upd["campos_modificados"]
         }
 
     async def regenerar_tarjeta(
@@ -1321,6 +1436,8 @@ class TarjetasService:
     ) -> Dict[str, Any]:
         try:
             payload = data.dict()
+            if payload.get("firma_director"):
+                payload["firma_director"] = ImageUtils.validate_png_base64(payload["firma_director"])
             new_id = await self.repository.create_institucional_version(payload, client_id)
             return {
                 "status": "success",
