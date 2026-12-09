@@ -105,9 +105,9 @@ async def _iniciar_queue_worker():
 async def _iniciar_tarea_programada_recurrente():
     from app.config.queue_config import queue_config
     from app.constants import DEFAULT_CLIENT_ID
-    import os, asyncio
+    import asyncio
 
-    client_id = int(os.getenv("CLIENT_ID")) if os.getenv("CLIENT_ID") and os.getenv("CLIENT_ID").isdigit() else DEFAULT_CLIENT_ID
+    client_id = DEFAULT_CLIENT_ID
     from app.services.scheduler_service import scheduler_service
     
     await asyncio.sleep(10)
@@ -155,21 +155,20 @@ async def _supervisor_background_tasks():
 
 @app.on_event("startup")
 async def startup_event():
-    import os
     from app.config.queue_config import queue_config
     from app.constants import DEFAULT_CLIENT_ID
     from app.repositories.tarjetas_repository import TarjetasRepository
     from app.core.task_tracker import create_tracked_task
+    from app.core.db_config import preload_config_cache
 
-    # 1. Cargar configuración dinámica de colas y worker desde la Base de Datos
+    # 1. Cargar configuración dinámica de colas y parámetros globales desde la Base de Datos
     try:
-        cid = int(os.getenv("CLIENT_ID")) if os.getenv("CLIENT_ID") and os.getenv("CLIENT_ID").isdigit() else DEFAULT_CLIENT_ID
+        cid = DEFAULT_CLIENT_ID
+        loaded_vars = await preload_config_cache(cid)
+        print(f"[Config] {loaded_vars} variables cargadas desde MySQL (tn_tarjetavirtual_config) para cliente {cid}.")
         repo = TarjetasRepository()
         try:
             await repo.ensure_new_requirements_schema(cid)
-            auth_cid = int(os.getenv("AUTH_CLIENT_ID", "20060"))
-            if auth_cid and auth_cid != cid:
-                await repo.ensure_new_requirements_schema(auth_cid)
         except Exception as e_schema:
             print(f"[Schema] Advertencia en migración de esquema de nuevos requerimientos: {e_schema}")
         config_db = await repo.get_queue_config(cid)

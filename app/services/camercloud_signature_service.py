@@ -18,15 +18,7 @@ from typing import Any, Dict, Optional
 
 import httpx
 
-from app.constants import (
-    CAMERCLOUD_BASE_URL,
-    CAMERCLOUD_CERTIFICATE_CODE,
-    CAMERCLOUD_CERTIFICATE_PASSWORD,
-    CAMERCLOUD_CLIENT_ID,
-    CAMERCLOUD_CLIENT_SECRET,
-    CAMERCLOUD_REDIRECT_URI,
-    CAMERCLOUD_TIMEOUT_SECONDS,
-)
+from app.core.db_config import get_camercloud_config, get_config_secret
 
 logger = logging.getLogger("camercloud_signature")
 COLOMBIA_TZ = timezone(timedelta(hours=-5))
@@ -53,20 +45,26 @@ class CamercloudSignatureService:
         client_secret: Optional[str] = None,
         redirect_uri: Optional[str] = None,
         certificate_code: Optional[str] = None,
-        certificate_password: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
     ):
-        self.base_url = (base_url or CAMERCLOUD_BASE_URL).rstrip("/")
-        self.client_id = (client_id or CAMERCLOUD_CLIENT_ID).strip()
-        self.client_secret = (client_secret or CAMERCLOUD_CLIENT_SECRET).strip()
-        self.redirect_uri = (redirect_uri or CAMERCLOUD_REDIRECT_URI).strip() or "*"
-        self.certificate_code = (
-            certificate_code if certificate_code is not None else CAMERCLOUD_CERTIFICATE_CODE
-        ).strip()
-        self.certificate_password = (
-            certificate_password if certificate_password is not None else CAMERCLOUD_CERTIFICATE_PASSWORD
-        ).strip()
-        self.timeout = float(timeout_seconds or CAMERCLOUD_TIMEOUT_SECONDS)
+        self._override_base_url = (base_url or "").strip().rstrip("/") or None
+        self._override_client_id = (client_id or "").strip() or None
+        self._override_client_secret = (client_secret or "").strip() or None
+        self._override_redirect_uri = (redirect_uri or "").strip() or None
+        self._override_timeout = float(timeout_seconds) if timeout_seconds is not None else None
+        self.base_url = self._override_base_url or "https://camercloud.camerfirma.com/fortress"
+        self.client_id = self._override_client_id or "CAMERFIRMACOLOMBIACAMERCLOUD"
+        self.client_secret = self._override_client_secret or ""
+        self.redirect_uri = self._override_redirect_uri or "*"
+        self.certificate_code = (certificate_code or "").strip()
+        self.timeout = self._override_timeout or 30.0
+
+    async def _sync_config(self) -> None:
+        cfg = await get_camercloud_config()
+        self.base_url = self._override_base_url or cfg["base_url"]
+        self.client_id = self._override_client_id or cfg["client_id"]
+        self.redirect_uri = self._override_redirect_uri or cfg["redirect_uri"]
+        self.timeout = self._override_timeout or float(cfg["timeout_seconds"])
 
     @classmethod
     def _get_lock(cls) -> asyncio.Lock:
@@ -94,10 +92,15 @@ class CamercloudSignatureService:
             if not force_refresh and self.__class__._cached_token and now < self.__class__._token_expires_at:
                 return self.__class__._cached_token
 
+            await self._sync_config()
+            resolved_secret = self._override_client_secret or (await get_config_secret("CAMERCLOUD_CLIENT_SECRET") or "").strip()
+            if not resolved_secret:
+                raise CamercloudError("CAMERCLOUD_CLIENT_SECRET no está configurado en tn_tarjetavirtual_config.")
+
             url = f"{self.base_url}/oauth2/v1/token"
             form_data = {
                 "client_id": self.client_id,
-                "client_secret": self.client_secret,
+                "client_secret": resolved_secret,
                 "redirect_uri": self.redirect_uri,
                 "grant_type": "client_credentials",
             }
@@ -134,6 +137,7 @@ class CamercloudSignatureService:
         if self.__class__._cached_certificate_code:
             return self.__class__._cached_certificate_code
 
+        await self._sync_config()
         url = f"{self.base_url}/api/v1/client/{self.client_id}/certificate"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.get(
@@ -173,6 +177,7 @@ class CamercloudSignatureService:
         if not code:
             return None
 
+        await self._sync_config()
         token = await self.obtener_token()
         url = f"{self.base_url}/api/v1/signature/download/{code}"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -212,6 +217,7 @@ class CamercloudSignatureService:
         if not pdf_bytes:
             raise CamercloudError("El contenido PDF a firmar está vacío.")
 
+        await self._sync_config()
         token = await self.obtener_token()
         custom_cert = (certificate_code or "").strip()
         cert_code = custom_cert if custom_cert else await self.resolver_certificate_code(token)
@@ -234,9 +240,6 @@ class CamercloudSignatureService:
                 }
             ],
         }
-        if self.certificate_password:
-            req_payload["certificatePassword"] = self.certificate_password
-
         sig_url = f"{self.base_url}/api/v1/signature"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp_req = await client.post(

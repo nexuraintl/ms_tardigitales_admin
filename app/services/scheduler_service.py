@@ -3,6 +3,7 @@ import time
 import logging
 from typing import Dict, Any, Optional
 from datetime import datetime, timezone, timedelta
+from app.constants import DEFAULT_CLIENT_ID
 from app.integrations.jcc_client import JccClient
 
 COLOMBIA_TZ = timezone(timedelta(hours=-5))
@@ -18,6 +19,7 @@ class SchedulerService:
         self.engine = EmisionEngineService(self.repository, self.jcc_client)
         self.ejecutando_ahora: bool = False
         self.sincronizando_estados_ahora: bool = False
+        self.actualizando_datos_ahora: bool = False
         self.ultima_ejecucion: Optional[str] = None
         self.ultimo_resultado: Optional[Dict[str, Any]] = None
         self.proxima_ejecucion: Optional[str] = None
@@ -53,6 +55,7 @@ class SchedulerService:
             "procesados_contadores": 0,
             "procesados_sociedades": 0,
             "creados": 0,
+            "actualizados_duplicado": 0,
             "omitidos_duplicados": 0,
             "errores": 0,
             "detalles": [],
@@ -62,7 +65,7 @@ class SchedulerService:
         try:
             tipos_contadores = ["primeraVez", "duplicado", "sustitucion"]
             tipos_sociedades = ["primeraVez", "modificacion", "duplicado"]
-            cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+            cid = client_id or DEFAULT_CLIENT_ID
 
             logger.info(f"[SchedulerService] Iniciando ciclo de emisión recurrente (client_id={cid})...")
 
@@ -101,14 +104,49 @@ class SchedulerService:
                     if not docs_todos:
                         continue
 
+                    # Mapeo de datos completos recibidos en la llamada masiva
+                    precargados_map = {str(item.get("no_documento", "")).strip(): item for item in disponibles if item.get("no_documento")}
+
                     # Filtrar contadores que ya cuentan con tarjeta emitida en el sistema
                     docs = await self.repository.filter_unregistered_accountants(docs_todos, cid)
+
+                    # HU Actualización de Primera vez a Duplicado desde MyJCC
+                    if tipo == "duplicado":
+                        docs_nuevos_set = set(docs)
+                        docs_existentes = [d for d in docs_todos if d not in docs_nuevos_set]
+                        actualizados_dup_cont = 0
+                        for doc_ex in docs_existentes:
+                            try:
+                                res_dup = await self.engine.procesar_duplicado_existente(
+                                    documento_o_nit=doc_ex,
+                                    tipo_tarjeta="contadores",
+                                    item_jcc=precargados_map.get(doc_ex),
+                                    client_id=cid,
+                                    usuario="Sistema Programado",
+                                    ip="127.0.0.1",
+                                    origen="AUTOMATICO"
+                                )
+                                if res_dup.get("actualizado"):
+                                    actualizados_dup_cont += 1
+                                    resumen["actualizados_duplicado"] += 1
+                                    resumen["procesados_contadores"] += 1
+                            except Exception as dup_err:
+                                logger.error(f"[SchedulerService] Error actualizando duplicado contador {doc_ex}: {dup_err}")
+                                resumen["errores"] += 1
+                                resumen["errores_detalle"].append(f"Contador duplicado {doc_ex}: {str(dup_err)}")
+
+                        if actualizados_dup_cont > 0:
+                            resumen["detalles"].append({
+                                "tipo": tipo,
+                                "tipo_tarjeta": "contadores",
+                                "total_actualizados_duplicado": actualizados_dup_cont,
+                                "estado": "DUPLICADOS_ACTUALIZADOS"
+                            })
+                            logger.info(f"[SchedulerService] {actualizados_dup_cont} contadores actualizados de Primera vez a Duplicado.")
+
                     if not docs:
                         logger.info(f"[SchedulerService] Contadores ({tipo}): Los {len(docs_todos)} registros reportados por JCC ya cuentan con tarjeta emitida. Omitiendo creación de lote.")
                         continue
-
-                    # Mapeo de datos completos recibidos en la llamada masiva
-                    precargados_map = {str(item.get("no_documento", "")).strip(): item for item in disponibles if item.get("no_documento")}
 
                     # -------------------------------------------------------------
                     # FASE 1: Ingesta Inmediata Garantizada (Fast-Path Persistence)
@@ -225,6 +263,44 @@ class SchedulerService:
 
                     # Filtrar sociedades que ya cuentan con tarjeta en el sistema (por raíz de NIT, DV o expediente)
                     pendientes = await self.repository.filter_unregistered_societies(disponibles, cid)
+
+                    # HU Actualización de Primera vez a Duplicado desde MyJCC
+                    if tipo == "duplicado":
+                        pendientes_ids = {id(x) for x in pendientes}
+                        existentes_items = [x for x in disponibles if id(x) not in pendientes_ids]
+                        actualizados_dup_soc = 0
+                        for item_ex in existentes_items:
+                            nit_ex = str(item_ex.get("nit") or item_ex.get("NIT", "")).strip()
+                            if not nit_ex:
+                                continue
+                            try:
+                                res_dup = await self.engine.procesar_duplicado_existente(
+                                    documento_o_nit=nit_ex,
+                                    tipo_tarjeta="sociedades",
+                                    item_jcc=item_ex,
+                                    client_id=cid,
+                                    usuario="Sistema Programado",
+                                    ip="127.0.0.1",
+                                    origen="AUTOMATICO"
+                                )
+                                if res_dup.get("actualizado"):
+                                    actualizados_dup_soc += 1
+                                    resumen["actualizados_duplicado"] += 1
+                                    resumen["procesados_sociedades"] += 1
+                            except Exception as dup_soc_err:
+                                logger.error(f"[SchedulerService] Error actualizando duplicado sociedad {nit_ex}: {dup_soc_err}")
+                                resumen["errores"] += 1
+                                resumen["errores_detalle"].append(f"Sociedad duplicado {nit_ex}: {str(dup_soc_err)}")
+
+                        if actualizados_dup_soc > 0:
+                            resumen["detalles"].append({
+                                "tipo": tipo,
+                                "tipo_tarjeta": "sociedades",
+                                "total_actualizados_duplicado": actualizados_dup_soc,
+                                "estado": "DUPLICADOS_ACTUALIZADOS"
+                            })
+                            logger.info(f"[SchedulerService] {actualizados_dup_soc} sociedades actualizadas de Primera vez a Duplicado.")
+
                     if not pendientes:
                         logger.info(f"[SchedulerService] Sociedades ({tipo}): Los {len(disponibles)} registros reportados por JCC ya cuentan con tarjeta emitida. Omitiendo creación de lote.")
                         continue
@@ -413,7 +489,7 @@ class SchedulerService:
           * Historial de estados -> registra cambio informativo indicando CANCELADO o FALLECIDO
           * Dispositivos asociados -> inactivos
         """
-        cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+        cid = client_id or DEFAULT_CLIENT_ID
         lote_tamano = max(1, min(int(chunk_size or 100), 500))
 
         if self.sincronizando_estados_ahora:
@@ -598,6 +674,177 @@ class SchedulerService:
 
         finally:
             self.sincronizando_estados_ahora = False
+
+    async def ejecutar_actualizacion_datos_masiva(
+        self,
+        client_id: Optional[int] = None,
+        origen: str = "CRON",
+        tipo_tarjeta_filtro: Optional[str] = None,
+        limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        HU Actualización automática de datos y aviso público:
+        Consulta POST /consultasall/ para los registros de contadores y sociedades,
+        reutilizando la misma comparación de campos que la acción manual.
+        - Solo inserta en tn_tarjetavirtual_actualizaciones_historial cuando se confirman cambios reales.
+        - Activa hubo_cambio_publico=1 únicamente si cambió al menos uno de los 7 campos visibles de la tarjeta.
+        - Los fallos por titular no detienen el lote ni generan entradas en el historial del titular.
+        """
+        if self.actualizando_datos_ahora:
+            return {
+                "estado": "EN_CURSO",
+                "origen": origen,
+                "message": "Ya existe una ejecución de actualización automática de datos en curso."
+            }
+
+        self.actualizando_datos_ahora = True
+        start_time = time.perf_counter()
+        fecha_inicio = datetime.now()
+        cid = client_id or DEFAULT_CLIENT_ID
+
+        tipos_objetivo = ("contadores", "sociedades")
+        if tipo_tarjeta_filtro:
+            tf = str(tipo_tarjeta_filtro).strip().lower()
+            if "sociedad" in tf:
+                tipos_objetivo = ("sociedades",)
+            elif "contador" in tf:
+                tipos_objetivo = ("contadores",)
+
+        resumen: Dict[str, Any] = {
+            "fecha_ejecucion": fecha_inicio.isoformat(),
+            "origen": origen,
+            "contadores_consultados": 0,
+            "sociedades_consultadas": 0,
+            "total_consultados": 0,
+            "actualizados": 0,
+            "actualizados_con_aviso_publico": 0,
+            "sin_cambio": 0,
+            "no_encontrados": 0,
+            "documentos_invalidos": 0,
+            "errores": 0,
+            "errores_detalle": [],
+            "actualizaciones": []
+        }
+
+        try:
+            for tipo_tarjeta in tipos_objetivo:
+                tarjetas = await self.repository.get_active_or_emitted_tarjetas(tipo_tarjeta, cid)
+                if not tarjetas:
+                    continue
+                if limit and limit > 0:
+                    tarjetas = tarjetas[:limit]
+
+                if tipo_tarjeta == "contadores":
+                    resumen["contadores_consultados"] = len(tarjetas)
+                else:
+                    resumen["sociedades_consultadas"] = len(tarjetas)
+
+                for card in tarjetas:
+                    tarjeta_id = card.get("id")
+                    raw_doc = str(card.get("documento_o_nit") or "").strip()
+                    doc_limpio = self.jcc_client._limpiar_documento(raw_doc, tipo_tarjeta)
+                    if not doc_limpio or not doc_limpio.isdigit():
+                        resumen["documentos_invalidos"] += 1
+                        continue
+
+                    try:
+                        consulta = await self.jcc_client.consultar_all(
+                            documento=raw_doc,
+                            tipo_tarjeta=tipo_tarjeta,
+                            client_id=cid
+                        )
+
+                        if not consulta or consulta.get("es_error_conexion"):
+                            err_msg = (consulta.get("error") if consulta else "Fallo de comunicación con MYJCC")
+                            resumen["errores"] += 1
+                            resumen["errores_detalle"].append(f"{tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {err_msg}")
+                            continue
+
+                        item_jcc = consulta.get("data")
+                        if not consulta.get("encontrado") or not item_jcc:
+                            resumen["no_encontrados"] += 1
+                            continue
+
+                        res_upd = await self.repository.actualizar_datos_personales_tarjeta(
+                            tarjeta_id=tarjeta_id,
+                            tipo_tarjeta=tipo_tarjeta,
+                            data_jcc=item_jcc,
+                            usuario="Sistema Programado",
+                            ip="127.0.0.1",
+                            client_id=cid,
+                            origen="AUTOMATICO"
+                        )
+
+                        if res_upd.get("hubo_cambio"):
+                            resumen["actualizados"] += 1
+                            if res_upd.get("hubo_cambio_publico"):
+                                resumen["actualizados_con_aviso_publico"] += 1
+                            resumen["actualizaciones"].append({
+                                "tarjeta_id": tarjeta_id,
+                                "tipo_tarjeta": tipo_tarjeta,
+                                "documento": doc_limpio,
+                                "hubo_cambio_publico": bool(res_upd.get("hubo_cambio_publico")),
+                                "campos_modificados": res_upd.get("campos_modificados") or []
+                            })
+                        else:
+                            resumen["sin_cambio"] += 1
+
+                    except Exception as card_err:
+                        logger.error(
+                            f"[SchedulerService] Error actualizando datos de {tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {card_err}",
+                            exc_info=True
+                        )
+                        resumen["errores"] += 1
+                        resumen["errores_detalle"].append(
+                            f"{tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {str(card_err)}"
+                        )
+
+            resumen["total_consultados"] = resumen["contadores_consultados"] + resumen["sociedades_consultadas"]
+            duracion_ms = int((time.perf_counter() - start_time) * 1000)
+            fecha_fin = datetime.now()
+
+            if resumen["errores"] > 0 and (resumen["actualizados"] > 0 or resumen["sin_cambio"] > 0):
+                estado_sync = "PARCIAL"
+            elif resumen["errores"] > 0:
+                estado_sync = "FALLIDO"
+            elif resumen["actualizados"] > 0:
+                estado_sync = "EXITOSO"
+            else:
+                estado_sync = "SIN_NOVEDAD"
+
+            resumen["duracion_ms"] = duracion_ms
+            resumen["estado"] = estado_sync
+
+            detalle_log = (
+                f"Actualización datos /consultasall/: {resumen['total_consultados']} consultadas, "
+                f"{resumen['actualizados']} actualizadas ({resumen['actualizados_con_aviso_publico']} con aviso público), "
+                f"{resumen['sin_cambio']} sin cambio, {resumen['no_encontrados']} sin registro, "
+                f"{resumen['errores']} errores."
+            )
+            if resumen["errores_detalle"]:
+                detalle_log += " Errores: " + " | ".join(resumen["errores_detalle"][:5])
+
+            try:
+                await self.repository.create_sincronizacion_log({
+                    "origen": f"DATOS_{origen.upper()}",
+                    "fecha_inicio": fecha_inicio,
+                    "fecha_fin": fecha_fin,
+                    "duracion_ms": duracion_ms,
+                    "estado": estado_sync,
+                    "total_encolados": resumen["total_consultados"],
+                    "contadores_encolados": resumen["contadores_consultados"],
+                    "sociedades_encoladas": resumen["sociedades_consultadas"],
+                    "errores_count": resumen["errores"],
+                    "detalle": detalle_log
+                }, client_id=cid)
+            except Exception as log_err:
+                logger.error(f"[SchedulerService] Error guardando log de actualización de datos: {log_err}")
+
+            logger.info(f"[SchedulerService] {detalle_log} ({duracion_ms}ms)")
+            return resumen
+
+        finally:
+            self.actualizando_datos_ahora = False
 
 # Instancia singleton para acceso y telemetría global
 scheduler_service = SchedulerService()

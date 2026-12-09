@@ -17,7 +17,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.platypus import Paragraph
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.enums import TA_JUSTIFY
-from app.constants import PUBLIC_CERT_VERIFY_BASE_URL
+from app.core.db_config import get_public_cert_verify_url_cached
 
 
 class CertificadoPdfService:
@@ -100,22 +100,29 @@ class CertificadoPdfService:
         return None
 
     @classmethod
-    def _requiere_aviso_actualizacion(cls, fecha_actualizacion_val: Any) -> bool:
+    def _requiere_aviso_actualizacion(
+        cls,
+        fecha_actualizacion_val: Any,
+        fecha_actual: Optional[date] = None,
+    ) -> bool:
         """
-        Retorna True si CON_FECHA_ACTUALIZACION tiene más de 1 año de antigüedad
-        respecto a la fecha actual (CON_FECHA_ACTUALIZACION < hoy - 1 año).
+        Regla de negocio – Validación de actualización anual de datos:
+        - Del 1 de enero al 1 de marzo (inclusive): se acepta actualización del año
+          inmediatamente anterior o del año en curso (anio_minimo = anio_actual - 1).
+        - Del 2 de marzo al 31 de diciembre: se exige actualización del año en curso
+          (anio_minimo = anio_actual).
+        Retorna True cuando anio(CON_FECHA_ACTUALIZACION) < anio_minimo.
         """
         fecha_act = cls._parse_date_only(fecha_actualizacion_val)
         if not fecha_act:
             return False
 
-        hoy = date.today()
-        try:
-            limite_un_anio = hoy.replace(year=hoy.year - 1)
-        except ValueError:
-            limite_un_anio = hoy.replace(year=hoy.year - 1, day=28)
+        hoy = fecha_actual or date.today()
+        anio_actual = hoy.year
+        fecha_limite = date(anio_actual, 3, 1)
+        anio_minimo = (anio_actual - 1) if hoy <= fecha_limite else anio_actual
 
-        return fecha_act < limite_un_anio
+        return fecha_act.year < anio_minimo
 
     def _parse_fecha(self, fecha_val: Any) -> tuple[int, str, int]:
         """Parsea fecha y retorna (dia, mes_nombre, anio)."""
@@ -411,11 +418,11 @@ class CertificadoPdfService:
             y_ant_bottom = 365.0 - h_ant
             p_ant.drawOn(c, x_left, y_ant_bottom)
 
-        # 7b. Aviso de incumplimiento de actualización de registro (> 1 año)
+        # 7b. Aviso de incumplimiento de obligación anual de actualización de datos
         y_p3_top = 313.0
         if mostrar_aviso_actualizacion:
             p_aviso = Paragraph(
-                "EL CONTADOR PÚBLICO NO HA CUMPLIDO CON LA OBLIGACIÓN DE ACTUALIZAR EL REGISTRO",
+                "EL CONTADOR PÚBLICO NO HA CUMPLIDO CON LA OBLIGACIÓN ANUAL DE ACTUALIZAR LOS DATOS REGISTRADOS.",
                 style_body,
             )
             w_aviso, h_aviso = p_aviso.wrap(width_body, 40)
@@ -478,7 +485,7 @@ class CertificadoPdfService:
         if not qr_url:
             token_verif = str(cert_data.get("token_verificacion") or "").strip()
             if token_verif:
-                qr_url = f"{PUBLIC_CERT_VERIFY_BASE_URL.rstrip('/')}/{token_verif}"
+                qr_url = f"{get_public_cert_verify_url_cached().rstrip('/')}/{token_verif}"
 
         legal_center_x = 306.0
         c.setFillColor(colors.black)

@@ -54,10 +54,6 @@ def _load_service_account_dict(service_account_raw: Optional[str] = None) -> Opt
         if parsed:
             return parsed
 
-    env_parsed = _parse_service_account_raw(os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON"))
-    if env_parsed:
-        return env_parsed
-
     sa_path = (
         os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
         or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")

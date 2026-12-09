@@ -102,7 +102,7 @@ async def get_lotes(
     """
     Lista todos los lotes de emisión masiva y tareas automáticas con paginación y filtros.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     ps = page_size or limit or 10
     if page is not None:
         p = max(1, page)
@@ -135,7 +135,7 @@ async def get_lote_detalle(
     """
     Retorna la cabecera y el detalle individual de cada registro del lote con su estado y mensajes.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     lote = await repo.get_emision_lote(lote_id, cid)
     if not lote:
         raise HTTPException(status_code=404, detail=f"Lote #{lote_id} no encontrado.")
@@ -161,7 +161,7 @@ async def get_configuracion(
     """
     Retorna la configuración activa en base de datos para el worker y la tarea periódica.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     config_db = await repo.get_queue_config(cid)
     if not config_db:
         # Fallback a los valores predeterminados de queue_config
@@ -179,7 +179,7 @@ async def update_configuracion(
     """
     Actualiza dinámicamente en MySQL los parámetros de colas, tandas, tiempos y Circuit Breaker.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     nueva_config = await repo.save_queue_config(cid, config_data)
     queue_config.load_from_db(nueva_config)
 
@@ -204,7 +204,7 @@ async def reiniciar_worker_en_caliente(
     """
     import asyncio
     from app.core.task_tracker import create_tracked_task
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
 
     # 1. Cargar configuración fresca de base de datos
     config_db = await repo.get_queue_config(cid)
@@ -240,7 +240,7 @@ async def ejecutar_tarea_manual(
     Dispara de forma manual e inmediata el barrido de JCC para contadores y sociedades,
     encolando los hallazgos en la tabla de lotes para su procesamiento por el Worker.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     try:
         resumen = await scheduler_service.ejecutar_emision_recurrente(client_id=cid, origen="MANUAL")
     except Exception as exc:
@@ -298,7 +298,7 @@ async def get_sincronizacion_historial(
     Retorna el historial cronológico de ejecuciones de sincronización desde la tabla
     física tn_tarjetavirtual_sincronizacion_logs, sin depender de la memoria volátil.
     """
-    cid = client_id or int(os.getenv("CLIENT_ID", "20001"))
+    cid = client_id or DEFAULT_CLIENT_ID
     logs = await repo.get_sincronizacion_logs(client_id=cid, limit=limit)
     return {
         "status": "success",
@@ -356,9 +356,9 @@ async def sincronizar_estados_cron(
     en una sola ejecución (internamente por bloques) el estado real de todas las tarjetas
     Activas y Emitidas contra POST /consultas/ de la API JCC.
     """
-    from app.core.db_config import get_config_var
+    from app.core.db_config import get_config_secret
     cid = client_id or DEFAULT_CLIENT_ID
-    expected_secret = (await get_config_var("SCHEDULER_SECRET", cid) or "").strip()
+    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
     if expected_secret and x_scheduler_secret != expected_secret:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -383,4 +383,50 @@ async def sincronizar_estados_cron(
         raise HTTPException(
             status_code=500,
             detail=f"Fallo en cron de sincronización de estados: {str(exc)}"
+        )
+
+
+# -----------------------------------------------------------------------------
+# 9. Endpoint Cron (Cloud Scheduler) de Actualización Masiva de Datos Personales
+# -----------------------------------------------------------------------------
+@cron_router.post("/actualizar-datos-cron")
+async def actualizar_datos_cron(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    tipo_tarjeta: Optional[str] = Query(None, description="Opcional: filtrar por 'contadores' o 'sociedades'"),
+    limit: Optional[int] = Query(None, ge=1, le=50000, description="Opcional: límite máximo de registros por tipo"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Cron / Cloud Scheduler para ejecutar la tarea programada
+    de actualización de datos personales vía POST /consultasall/ para contadores y sociedades.
+    """
+    from app.core.db_config import get_config_secret
+    cid = client_id or DEFAULT_CLIENT_ID
+    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
+    if expected_secret and x_scheduler_secret != expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Header X-Scheduler-Secret inválido o ausente.",
+        )
+    try:
+        resumen = await scheduler_service.ejecutar_actualizacion_datos_masiva(
+            client_id=cid,
+            origen="CRON",
+            tipo_tarjeta_filtro=tipo_tarjeta,
+            limit=limit
+        )
+        return {
+            "status": "success",
+            "message": (
+                f"Cron de actualización de datos completado: {resumen.get('total_consultados', 0)} consultadas, "
+                f"{resumen.get('actualizados', 0)} actualizadas ({resumen.get('actualizados_con_aviso_publico', 0)} con aviso público), "
+                f"{resumen.get('errores', 0)} errores."
+            ),
+            "data": resumen
+        }
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron de actualización de datos: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron de actualización de datos: {str(exc)}"
         )

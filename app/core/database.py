@@ -55,15 +55,9 @@ async def get_client_mysql_config(client_id: int):
         connection.close()
 
 async def get_client_connection(client_id: int | None = None):
-    # 1. Resolver el client_id (con fallback temporal a la constante global del microservicio)
+    # 1. Resolver el client_id (constante global de bootstrap si no llega por parámetro)
     if not client_id:
-        default_id = os.getenv("CLIENT_ID")
-        if default_id and str(default_id).strip().isdigit():
-            client_id = int(str(default_id).strip())
-        else:
-            # NOTA: Solución temporal para evitar fallos en workers/schedulers
-            # cuando el archivo .env es sobreescrito en despliegues automatizados (Preproducción).
-            client_id = DEFAULT_CLIENT_ID
+        client_id = DEFAULT_CLIENT_ID
 
     if not client_id:
         raise PipelineException(

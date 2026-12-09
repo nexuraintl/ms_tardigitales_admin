@@ -5,22 +5,10 @@ import httpx
 from typing import Dict, Any, Optional, List
 from app.services.auditoria_service import AuditoriaService
 from app.repositories.tarjetas_repository import TarjetasRepository
-from app.constants import USE_PHP_VPN_BRIDGE, PREPROD_PHP_BRIDGE_URL, OFFICIAL_JCC_API_URL
+from app.constants import DEFAULT_CLIENT_ID
+from app.core.db_config import get_config_secret, get_jcc_api_base_url
 
 logger = logging.getLogger("jcc_client")
-
-if USE_PHP_VPN_BRIDGE:
-    _bridge_url = PREPROD_PHP_BRIDGE_URL.rstrip("/")
-    if not _bridge_url.endswith("/api/TarjetasDigitales"):
-        _bridge_url = f"{_bridge_url}/api/TarjetasDigitales"
-    PROD_BASE_URL = _bridge_url
-else:
-    PROD_BASE_URL = OFFICIAL_JCC_API_URL.rstrip("/")
-
-JCC_API_BEARER_TOKEN = os.getenv(
-    "JCC_API_BEARER_TOKEN",
-    "kvllYI0urrjVdqYOUTJZw7p5qIG9U5c8XlnNs60MMfC5yYArY3JuntakvllYI0urrjVdqYOUTJZw7p5qIG9U5c8XlnNs60MMfC5yYArY3"
-)
 
 
 
@@ -37,6 +25,33 @@ class JccClient:
             if "respuesta" in inner_data and isinstance(inner_data["respuesta"], dict):
                 return inner_data["respuesta"]
         return data
+
+    def _normalizar_foto_b64(self, raw_foto: Any) -> Optional[str]:
+        """
+        Normaliza una cadena de foto/PDF en Base64 retornada por la API JCC.
+        Solo descarta mensajes de error/inexistencia en cadenas cortas para evitar
+        falsos positivos al buscar la subcadena 'error' dentro de un Base64 válido.
+        """
+        if not raw_foto:
+            return None
+        foto_str = str(raw_foto).strip()
+        if not foto_str:
+            return None
+        if foto_str.startswith("data:"):
+            comma_idx = foto_str.find(",")
+            payload = foto_str[comma_idx + 1:].strip() if comma_idx >= 0 else ""
+            if not payload:
+                return None
+            if len(payload) < 200:
+                lower = payload.lower()
+                if "no existe" in lower or "error" in lower:
+                    return None
+            return foto_str
+        if len(foto_str) < 200:
+            lower = foto_str.lower()
+            if "no existe" in lower or "error" in lower:
+                return None
+        return f"data:image/jpeg;base64,{foto_str}"
 
     def _limpiar_documento(self, documento: str, tipo_tarjeta: str) -> str:
         """
@@ -63,12 +78,16 @@ class JccClient:
         documento: str,
         tipo_tarjeta: str = "contadores",
         tipo: str = "",
-        client_id: Optional[int] = None
+        client_id: Optional[int] = None,
+        cambiar_estado: bool = False
     ) -> Dict[str, Any]:
         documento_limpio = self._limpiar_documento(documento, tipo_tarjeta) if documento else ""
 
+        resolved_client_id = client_id or DEFAULT_CLIENT_ID
+        base_url, host_header = await get_jcc_api_base_url(resolved_client_id)
+        bearer_token = (await get_config_secret("JCC_API_BEARER_TOKEN", resolved_client_id) or "").strip()
         prod_endpoint = "/sociedades/" if tipo_tarjeta == "sociedades" else "/contadores/"
-        url = f"{PROD_BASE_URL}{prod_endpoint}"
+        url = f"{base_url}{prod_endpoint}"
         self.last_url = url
         self.last_metodo = "POST"
 
@@ -77,23 +96,22 @@ class JccClient:
         payload = {
             "tipo": tipo_final,
             "documento": documento_limpio,
-            "cambiarEstado": False
+            "cambiarEstado": bool(cambiar_estado)
         }
 
         headers = {
-            "Authorization": f"Bearer {JCC_API_BEARER_TOKEN}",
+            "Authorization": f"Bearer {bearer_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         }
-        if any(k in url for k in ("host.docker.internal", "localhost", "127.0.0.1")):
-            headers["Host"] = "local-jcc.nexura.com.co"
+        if host_header:
+            headers["Host"] = host_header
 
-        resolved_client_id = client_id or int(os.getenv("CLIENT_ID", "20001"))
         start_time = time.perf_counter()
 
         try:
-            async with httpx.AsyncClient(timeout=60.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
                 response = await client.post(url, json=payload, headers=headers)
 
             duracion_ms = int((time.perf_counter() - start_time) * 1000)
@@ -146,11 +164,8 @@ class JccClient:
 
                 disponibles_limpios = []
                 for raw_item in (disponibles if disponibles else [{}]):
-                    foto_b64 = pdf or raw_item.get("FOTO") or raw_item.get("foto") or ""
-                    if not foto_b64 or "no existe" in str(foto_b64).lower() or "error" in str(foto_b64).lower():
-                        foto_b64 = None
-                    elif not foto_b64.startswith("data:"):
-                        foto_b64 = f"data:image/jpeg;base64,{foto_b64}"
+                    raw_foto = pdf or raw_item.get("PDF") or raw_item.get("pdf") or raw_item.get("FOTO") or raw_item.get("foto") or ""
+                    foto_b64 = self._normalizar_foto_b64(raw_foto)
 
                     clean_record = {
                         "no_tarjeta": raw_item.get("NO_TARJETA") or raw_item.get("no_tarjeta", ""),
@@ -244,7 +259,10 @@ class JccClient:
         tipo_payload = "sociedad" if tipo_norm == "sociedades" else "contador"
         documento_limpio = self._limpiar_documento(documento, tipo_norm) if documento else ""
 
-        url = f"{PROD_BASE_URL}/consultasall/"
+        resolved_client_id = client_id or DEFAULT_CLIENT_ID
+        base_url, host_header = await get_jcc_api_base_url(resolved_client_id)
+        bearer_token = (await get_config_secret("JCC_API_BEARER_TOKEN", resolved_client_id) or "").strip()
+        url = f"{base_url}/consultasall/"
         self.last_url = url
         self.last_metodo = "POST"
 
@@ -254,19 +272,18 @@ class JccClient:
         }
 
         headers = {
-            "Authorization": f"Bearer {JCC_API_BEARER_TOKEN}",
+            "Authorization": f"Bearer {bearer_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         }
-        if any(k in url for k in ("host.docker.internal", "localhost", "127.0.0.1")):
-            headers["Host"] = "local-jcc.nexura.com.co"
+        if host_header:
+            headers["Host"] = host_header
 
-        resolved_client_id = client_id or int(os.getenv("CLIENT_ID", "20001"))
         start_time = time.perf_counter()
 
         try:
-            async with httpx.AsyncClient(timeout=60.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
                 response = await client.post(url, json=payload, headers=headers)
 
             duracion_ms = int((time.perf_counter() - start_time) * 1000)
@@ -323,11 +340,8 @@ class JccClient:
                     if not isinstance(raw_item, dict):
                         continue
 
-                    foto_b64 = raw_item.get("FOTO") or raw_item.get("foto") or raw_item.get("pdf") or ""
-                    if not foto_b64 or "no existe" in str(foto_b64).lower() or "error" in str(foto_b64).lower():
-                        foto_b64 = None
-                    elif not str(foto_b64).startswith("data:"):
-                        foto_b64 = f"data:image/jpeg;base64,{foto_b64}"
+                    raw_foto = raw_item.get("FOTO") or raw_item.get("foto") or raw_item.get("PDF") or raw_item.get("pdf") or ""
+                    foto_b64 = self._normalizar_foto_b64(raw_foto)
 
                     raw_no_doc = raw_item.get("NO_DOCUMENTO") if raw_item.get("NO_DOCUMENTO") is not None else raw_item.get("no_documento")
                     raw_nit = raw_item.get("NIT") if raw_item.get("NIT") is not None else raw_item.get("nit")
@@ -451,7 +465,10 @@ class JccClient:
                 "error": None
             }
 
-        url = f"{PROD_BASE_URL}/consultas/"
+        resolved_client_id = client_id or DEFAULT_CLIENT_ID
+        base_url, host_header = await get_jcc_api_base_url(resolved_client_id)
+        bearer_token = (await get_config_secret("JCC_API_BEARER_TOKEN", resolved_client_id) or "").strip()
+        url = f"{base_url}/consultas/"
         self.last_url = url
         self.last_metodo = "POST"
 
@@ -461,19 +478,18 @@ class JccClient:
         }
 
         headers = {
-            "Authorization": f"Bearer {JCC_API_BEARER_TOKEN}",
+            "Authorization": f"Bearer {bearer_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         }
-        if any(k in url for k in ("host.docker.internal", "localhost", "127.0.0.1")):
-            headers["Host"] = "local-jcc.nexura.com.co"
+        if host_header:
+            headers["Host"] = host_header
 
-        resolved_client_id = client_id or int(os.getenv("CLIENT_ID", "20001"))
         start_time = time.perf_counter()
 
         try:
-            async with httpx.AsyncClient(timeout=60.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
                 response = await client.post(url, json=payload, headers=headers)
 
             duracion_ms = int((time.perf_counter() - start_time) * 1000)
