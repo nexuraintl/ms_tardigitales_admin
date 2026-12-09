@@ -9,7 +9,7 @@ from app.repositories.notificaciones_repository import NotificacionesRepository
 from app.schemas.notificaciones_schema import NotificacionCreateSchema
 from app.core.exceptions import PipelineException
 from app.constants import DEFAULT_CLIENT_ID
-from app.core.db_config import get_config_var
+from app.core.db_config import get_config_secret, get_config_var
 from app.services.fcm_push_service import FcmPushService
 
 logger = logging.getLogger("notificaciones_service")
@@ -128,7 +128,7 @@ class NotificacionesService:
         if "push" not in (canal or "").strip().lower():
             return None
 
-        sa_raw = await get_config_var("FIREBASE_SERVICE_ACCOUNT_JSON", client_id)
+        sa_raw = await get_config_secret("FIREBASE_SERVICE_ACCOUNT_JSON", client_id)
         self.fcm_service.ensure_initialized(sa_raw)
 
         use_topics_val = await get_config_var("FCM_USE_TOPICS", client_id, default="true")
@@ -484,7 +484,7 @@ class NotificacionesService:
     ) -> Dict[str, Any]:
         """Suscribe en lote todos los tokens FCM activos a los topics de su audiencia."""
         cid = client_id or DEFAULT_CLIENT_ID
-        sa_raw = await get_config_var("FIREBASE_SERVICE_ACCOUNT_JSON", cid)
+        sa_raw = await get_config_secret("FIREBASE_SERVICE_ACCOUNT_JSON", cid)
         self.fcm_service.ensure_initialized(sa_raw)
         grouped = await self.repository.get_active_fcm_tokens_by_tipo(cid)
         res_cont = await asyncio.to_thread(

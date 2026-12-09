@@ -63,12 +63,12 @@ class PdfGeneratorService:
         return os.path.join(base_dir, "assets", filename)
 
     @classmethod
-    def _generate_default_avatar_bytes(cls) -> bytes:
+    def _generate_default_avatar_bytes(cls, target_pt: tuple = (110, 146)) -> bytes:
         """
         Genera el avatar neutro por defecto (idéntico a default-avatar.svg del componente de tarjeta:
-        fondo degradado #334155 -> #1e293b y silueta #cbd5e1) en 460x584 px (115x146 pt @ 4x).
+        fondo degradado #334155 -> #1e293b y silueta #cbd5e1) @ 4x según la proporción del tipo de tarjeta.
         """
-        w, h = 460, 584
+        w, h = int(target_pt[0] * 4), int(target_pt[1] * 4)
         im = PILImage.new("RGBA", (w, h), (30, 41, 59, 255))
         draw = PILImageDraw.Draw(im)
 
@@ -83,10 +83,12 @@ class PdfGeneratorService:
         # Silueta neutra en color #CBD5E1 (203, 213, 225)
         fg = (203, 213, 225, 255)
         # Cabeza centrada
-        cx, cy, cr = 230, 212, 84
+        cx, cy = w // 2, int(h * 0.363)
+        cr = int(min(w, h) * 0.183)
         draw.ellipse([(cx - cr, cy - cr), (cx + cr, cy + cr)], fill=fg)
         # Hombros / torso redondeado
-        draw.pieslice([(62, 334), (398, 630)], start=180, end=360, fill=fg)
+        half_w = int(min(w, h) * 0.365)
+        draw.pieslice([(cx - half_w, int(h * 0.572)), (cx + half_w, int(h * 1.079))], start=180, end=360, fill=fg)
 
         buf = io.BytesIO()
         im.save(buf, format="PNG")
@@ -124,17 +126,24 @@ class PdfGeneratorService:
         return [line1, rest]
 
     @classmethod
-    def _prepare_rounded_photo(cls, raw_bytes: bytes, bg_crop: PILImage.Image = None) -> str:
+    def _prepare_rounded_photo(
+        cls,
+        raw_bytes: bytes,
+        bg_crop: PILImage.Image = None,
+        target_pt: tuple = (110, 146),
+        centering: tuple = (0.5, 0.35)
+    ) -> str:
         """
-        Ajusta la foto a proporción 115x146 pt (~30% más grande que 90x120 pt) sin estirarla (recorte centrado),
+        Ajusta la foto/logo a la relación de aspecto oficial de la consulta digital
+        (contadores 3:4 -> 110x146 pt, sociedades 163:175 -> 136x146 pt) sin deformarla,
         con esquinas redondeadas limpias (antialiasing 4x) y sin ningún borde adicional.
         """
         im = PILImage.open(io.BytesIO(raw_bytes)).convert("RGBA")
-        target_size = (460, 584)  # 115 x 146 pt @ 4x
-        radius = 56               # 14 pt @ 4x
+        target_size = (int(target_pt[0] * 4), int(target_pt[1] * 4))
+        radius = 56  # 14 pt @ 4x
 
-        # Recorte inteligente sin deformar ni estirar (centrado horizontal, ligeramente superior para rostros)
-        im = PILImageOps.fit(im, target_size, method=PILImage.Resampling.LANCZOS, centering=(0.5, 0.35))
+        # Recorte proporcional sin deformar ni estirar
+        im = PILImageOps.fit(im, target_size, method=PILImage.Resampling.LANCZOS, centering=centering)
 
         # Máscara de esquinas redondeadas con supersampling 4x para bordes completamente limpios y suaves
         ss = 4
@@ -363,14 +372,32 @@ class PdfGeneratorService:
         if tarjeta.get("cargo_director"):
             svg = svg.replace(">DIRECTOR GENERAL<", f">{tarjeta['cargo_director']}<")
 
+        # Ajuste del pie legal para tarjetas de sociedades (Entidad prestadora de servicios contables)
+        if tipo_tarjeta == "sociedades":
+            svg = re.sub(
+                r'<text[^>]*>\s*<tspan[^>]*>Este documento acredita la calidad de Contador\s*</tspan>\s*<tspan[^>]*>P&#xfa;blico, conforme a lo establecido en la Ley 43 de\s*</tspan>\s*<tspan[^>]*>1990 y el Decreto 1510 de 1998\.</tspan>\s*</text>',
+                '<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11.5" letter-spacing="0px"><tspan x="181" y="728.5">Este documento acredita la calidad de entidad</tspan><tspan x="181" y="743.5">prestadora de servicios contables, conforme a</tspan><tspan x="181" y="758.5">lo establecido en la Ley 43 de 1990 y el Decreto</tspan><tspan x="181" y="773.5">1510 de 1998.</tspan></text>',
+                svg
+            )
+
         # 7. Inyección del Contenedor de la Tarjeta con Sombra 3D, Fondo y Borde Visible
-        card_clip_def = '''
+        # Relación de aspecto de foto/logo idéntica a la consulta digital (TarjetaCredencialComponent):
+        # - Contadores: 3:4 (131.25 x 175 -> 0.75) => 110 x 146 pt
+        # - Sociedades: media fila x 175 (163 x 175 -> 0.9314) => 136 x 146 pt
+        if tipo_tarjeta == "sociedades":
+            photo_w, photo_h = 136, 146
+            photo_centering = (0.5, 0.5)
+        else:
+            photo_w, photo_h = 110, 146
+            photo_centering = (0.5, 0.35)
+
+        card_clip_def = f'''
 <defs>
 <clipPath id="card_clip">
   <rect x="135" y="12" width="342" height="361.284" rx="24"/>
 </clipPath>
 <clipPath id="photo_clip">
-  <rect x="151" y="88" width="115" height="146" rx="14"/>
+  <rect x="151" y="88" width="{photo_w}" height="{photo_h}" rx="14"/>
 </clipPath>
 '''
         svg = svg.replace('<defs>', card_clip_def, 1)
@@ -415,7 +442,7 @@ class PdfGeneratorService:
 
         if not photo_bytes:
             # Sin fotografía: usar silueta neutra por defecto (default-avatar.svg) tanto para contadores como sociedades
-            photo_bytes = cls._generate_default_avatar_bytes()
+            photo_bytes = cls._generate_default_avatar_bytes(target_pt=(photo_w, photo_h))
 
         if photo_bytes:
             bg_crop = None
@@ -424,15 +451,20 @@ class PdfGeneratorService:
                     pat_im = PILImage.open(io.BytesIO(pattern_bytes)).convert("L").resize((1368, 1445), PILImage.Resampling.LANCZOS)
                     white_bg = PILImage.new("L", pat_im.size, 255)
                     card_bg = PILImage.blend(white_bg, pat_im, alpha=0.04).convert("RGBA")
-                    # Recorte exacto de la zona de la foto (x=151..266, y=88..234 relativo a la tarjeta x=135, y=12 @ 4x)
-                    bg_crop = card_bg.crop((64, 304, 524, 888))
+                    # Recorte exacto de la zona de la foto (x=151..151+photo_w, y=88..88+photo_h relativo a la tarjeta x=135, y=12 @ 4x)
+                    bg_crop = card_bg.crop((64, 304, 64 + photo_w * 4, 304 + photo_h * 4))
                 except Exception:
                     bg_crop = None
-            foto_uri = cls._prepare_rounded_photo(photo_bytes, bg_crop=bg_crop)
+            foto_uri = cls._prepare_rounded_photo(
+                photo_bytes,
+                bg_crop=bg_crop,
+                target_pt=(photo_w, photo_h),
+                centering=photo_centering
+            )
             svg = re.sub(r'<path[^>]*fill="white"[^>]*/>', '', svg)
             svg = re.sub(
                 r'<path[^>]*fill="url\(#pattern1_270_2849\)"[^>]*/>',
-                f'<image x="151" y="88" width="115" height="146" xlink:href="{foto_uri}"/>',
+                f'<image x="151" y="88" width="{photo_w}" height="{photo_h}" xlink:href="{foto_uri}"/>',
                 svg
             )
             svg = re.sub(r'<path[^>]*fill="url\(#pattern2_270_2849\)"[^>]*/>', '', svg)
@@ -445,13 +477,13 @@ class PdfGeneratorService:
             or tarjeta.get("hash_registro")
             or ""
         )
-        from app.constants import PUBLIC_TARJETA_VERIFY_BASE_URL
+        from app.core.db_config import get_public_tarjeta_verify_url_cached
         raw_base = str(tarjeta.get("base_url") or "").strip()
         m_origin = re.match(r"^(https?://[^/]+)", raw_base)
         if m_origin:
             qr_url = f"{m_origin.group(1)}/tarjetas-digitales/verificar?token={token_verif}"
         else:
-            qr_url = f"{PUBLIC_TARJETA_VERIFY_BASE_URL.rstrip('/')}?token={token_verif}"
+            qr_url = f"{get_public_tarjeta_verify_url_cached().rstrip('/')}?token={token_verif}"
         qr = qrcode.QRCode(
             version=1,
             error_correction=qrcode.constants.ERROR_CORRECT_M,

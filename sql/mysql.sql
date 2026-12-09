@@ -413,3 +413,22 @@ CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_certificados_expedidos` (
   KEY `idx_cert_doc` (`documento`),
   KEY `idx_cert_fecha` (`fecha_generacion`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- =======================================
+-- TABLA: tn_tarjetavirtual_actualizaciones_historial
+-- =======================================
+CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_actualizaciones_historial` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `tarjeta_id` int(11) NOT NULL,
+  `tipo_tarjeta` varchar(30) NOT NULL DEFAULT 'contadores',
+  `origen` varchar(20) NOT NULL DEFAULT 'MANUAL',
+  `hubo_cambio_publico` tinyint(1) NOT NULL DEFAULT 0,
+  `campos_modificados` longtext DEFAULT NULL,
+  `usuario` varchar(150) NOT NULL,
+  `ip` varchar(64) DEFAULT NULL,
+  `fecha` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_tarjeta_tipo` (`tarjeta_id`,`tipo_tarjeta`),
+  KEY `idx_fecha` (`fecha`),
+  KEY `idx_act_hist_publico` (`tarjeta_id`,`tipo_tarjeta`,`hubo_cambio_publico`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
