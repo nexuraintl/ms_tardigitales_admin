@@ -335,12 +335,20 @@ class JccClient:
                         "es_error_conexion": False
                     }
 
+                root_foto = (
+                    data.get("FOTO") or data.get("foto") or data.get("PDF") or data.get("pdf") or ""
+                    if isinstance(data, dict) else ""
+                )
                 registros_limpios = []
                 for raw_item in resultados:
                     if not isinstance(raw_item, dict):
                         continue
 
-                    raw_foto = raw_item.get("FOTO") or raw_item.get("foto") or raw_item.get("PDF") or raw_item.get("pdf") or ""
+                    raw_foto = (
+                        raw_item.get("FOTO") or raw_item.get("foto")
+                        or raw_item.get("PDF") or raw_item.get("pdf")
+                        or root_foto
+                    )
                     foto_b64 = self._normalizar_foto_b64(raw_foto)
 
                     raw_no_doc = raw_item.get("NO_DOCUMENTO") if raw_item.get("NO_DOCUMENTO") is not None else raw_item.get("no_documento")
