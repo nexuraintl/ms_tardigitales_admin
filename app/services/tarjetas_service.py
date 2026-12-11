@@ -1405,7 +1405,8 @@ class TarjetasService:
         mail_result = await despachar_correo_activacion(
             correo=correo_tit,
             nombre=nombre_tit,
-            hash_sha256=res_regen["hash_sha256"]
+            hash_sha256=res_regen["hash_sha256"],
+            tipo_asociado=t_upd.get("tipo_asociado") or tarjeta.get("tipo_asociado"),
         )
 
         mail_status = str((mail_result or {}).get("status") or "").lower()

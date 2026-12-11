@@ -7,11 +7,23 @@ Unidad Administrativa Especial Junta Central de Contadores (UAE JCC).
 import os
 import io
 import re
+import logging
+import shutil
+import subprocess
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from datetime import datetime, date
 from typing import Dict, Any, Optional, List, Tuple
 from xml.sax.saxutils import escape as xml_escape
+
+try:
+    from lxml import etree as LXML_ET
+except Exception:
+    LXML_ET = None
+
+logger = logging.getLogger("constancia_activacion_pdf")
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib import colors
@@ -692,19 +704,205 @@ class ConstanciaActivacionPdfService:
                 default_after=2.0, draw_page_chrome=lambda: None, allow_page_break=False,
             )
 
+    @classmethod
+    def _reemplazar_placeholders_xml_bytes(cls, xml_bytes: bytes, mapa: Dict[str, str]) -> bytes:
+        """
+        Reemplaza placeholders {PALABRA_CLAVE} directamente sobre los nodos <w:t> de un XML OOXML
+        sin alterar el resto de la estructura del documento (marcas de agua, imágenes, estilos,
+        tablas, bordes, encabezados ni posicionamiento flotante).
+        Soporta placeholders que Microsoft Word haya partido en múltiples <w:r><w:t>.
+        """
+        if not xml_bytes or b"{" not in xml_bytes:
+            return xml_bytes
+
+        pattern = re.compile(r"\{\s*([A-Za-z0-9_ÁÉÍÓÚÑáéíóúñ]+)\s*\}")
+        xml_space_attr = "{http://www.w3.org/XML/1998/namespace}space"
+
+        if LXML_ET is not None:
+            parser = LXML_ET.XMLParser(remove_blank_text=False, resolve_entities=False)
+            root = LXML_ET.fromstring(xml_bytes, parser=parser)
+        else:
+            root = ET.fromstring(xml_bytes)
+
+        changed = False
+        for p in root.iter(f"{W_NS}p"):
+            t_nodes = list(p.iter(f"{W_NS}t"))
+            if not t_nodes:
+                continue
+
+            spans: List[Tuple[Any, int, int]] = []
+            parts: List[str] = []
+            cursor = 0
+            for t in t_nodes:
+                txt = t.text or ""
+                end = cursor + len(txt)
+                spans.append((t, cursor, end))
+                parts.append(txt)
+                cursor = end
+
+            full_text = "".join(parts)
+            if "{" not in full_text:
+                continue
+
+            matches = list(pattern.finditer(full_text))
+            if not matches:
+                continue
+
+            # Procesar de atrás hacia adelante para no invalidar offsets de otros matches
+            for m in reversed(matches):
+                key = m.group(1).strip()
+                replacement = mapa.get(key, "")
+                m_start, m_end = m.start(), m.end()
+
+                overlapping = [
+                    (idx, node, s, e)
+                    for idx, (node, s, e) in enumerate(spans)
+                    if e > m_start and s < m_end
+                ]
+                if not overlapping:
+                    continue
+
+                first_idx, first_node, first_s, first_e = overlapping[0]
+                first_txt = first_node.text or ""
+                prefix = first_txt[: max(0, m_start - first_s)]
+
+                if len(overlapping) == 1:
+                    suffix = first_txt[max(0, m_end - first_s) :]
+                    new_txt = prefix + replacement + suffix
+                    first_node.text = new_txt
+                    if new_txt != new_txt.strip():
+                        first_node.set(xml_space_attr, "preserve")
+                else:
+                    new_first = prefix + replacement
+                    first_node.text = new_first
+                    if new_first != new_first.strip():
+                        first_node.set(xml_space_attr, "preserve")
+
+                    for _, mid_node, _, _ in overlapping[1:-1]:
+                        mid_node.text = ""
+
+                    _, last_node, last_s, _ = overlapping[-1]
+                    last_txt = last_node.text or ""
+                    last_suffix = last_txt[max(0, m_end - last_s) :]
+                    last_node.text = last_suffix
+                    if last_suffix and last_suffix != last_suffix.strip():
+                        last_node.set(xml_space_attr, "preserve")
+
+                changed = True
+
+        if not changed:
+            return xml_bytes
+
+        if LXML_ET is not None:
+            return LXML_ET.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    @classmethod
+    def reemplazar_placeholders_docx(cls, docx_bytes: bytes, mapa: Dict[str, str]) -> bytes:
+        """
+        Toma el paquete .docx original y devuelve un nuevo .docx en memoria preservando
+        byte a byte todas las imágenes, marcas de agua, relaciones, estilos y configuración,
+        reemplazando únicamente los placeholders {CLAVE} en los XML de texto.
+        """
+        xml_pattern = re.compile(r"^word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$", re.IGNORECASE)
+        out_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zin:
+            with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if xml_pattern.match(info.filename):
+                        try:
+                            data = cls._reemplazar_placeholders_xml_bytes(data, mapa)
+                        except Exception as e_xml:
+                            logger.warning(
+                                "[ConstanciaActivacionPdf] Error reemplazando placeholders en %s: %s",
+                                info.filename,
+                                e_xml,
+                            )
+                    zout.writestr(info, data)
+        out_buf.seek(0)
+        return out_buf.getvalue()
+
+    @staticmethod
+    def convertir_docx_a_pdf_libreoffice(docx_bytes: bytes, timeout_sec: int = 45) -> Optional[bytes]:
+        """
+        Convierte un .docx a PDF usando LibreOffice Writer en modo headless con perfil
+        temporal aislado por ejecución (seguro para concurrencia y contenedores sin root).
+        """
+        soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
+        if not soffice_bin:
+            return None
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="jcc_docx_") as tmpdir:
+                input_path = os.path.join(tmpdir, "soporte.docx")
+                profile_dir = os.path.join(tmpdir, "lo_profile")
+                os.makedirs(profile_dir, exist_ok=True)
+                with open(input_path, "wb") as fh:
+                    fh.write(docx_bytes)
+
+                profile_uri = Path(profile_dir).resolve().as_uri()
+                cmd = [
+                    soffice_bin,
+                    "--headless",
+                    "--nologo",
+                    "--nodefault",
+                    "--norestore",
+                    "--nolockcheck",
+                    f"-env:UserInstallation={profile_uri}",
+                    "--convert-to",
+                    "pdf:writer_pdf_Export",
+                    "--outdir",
+                    tmpdir,
+                    input_path,
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                output_pdf = os.path.join(tmpdir, "soporte.pdf")
+                if proc.returncode == 0 and os.path.isfile(output_pdf):
+                    with open(output_pdf, "rb") as pf:
+                        pdf_bytes = pf.read()
+                    if pdf_bytes.startswith(b"%PDF"):
+                        return pdf_bytes
+                logger.warning(
+                    "[ConstanciaActivacionPdf] LibreOffice no generó PDF válido (rc=%s): %s",
+                    proc.returncode,
+                    (proc.stderr or b"").decode("utf-8", errors="ignore")[:400],
+                )
+        except Exception as e_lo:
+            logger.warning("[ConstanciaActivacionPdf] Error invocando LibreOffice headless: %s", e_lo)
+        return None
+
     def generar_pdf_desde_docx(self, docx_bytes: Optional[bytes], datos: Dict[str, Any]) -> bytes:
         """
-        Renderiza en PDF la plantilla Word (.docx) activa usando ReportLab puro,
-        respetando tamaño de página, márgenes, encabezado, pie de página, imágenes,
-        colores, estilos, tabuladores y tablas directamente desde el paquete OOXML.
+        Reemplaza los placeholders directamente sobre el archivo Word (.docx) original
+        sin alterar marcas de agua, imágenes ni formato, y lo convierte fielmente a PDF
+        con LibreOffice headless. Si LibreOffice no estuviera disponible, usa ReportLab
+        como respaldo automático.
         """
         if not docx_bytes:
             return self.generar_pdf(datos)
 
-        try:
-            tipo = str(datos.get("tipo_tarjeta") or datos.get("tipo") or "contadores").lower()
-            mapa = self.construir_mapa_reemplazo(datos, tipo)
+        tipo = str(datos.get("tipo_tarjeta") or datos.get("tipo") or "contadores").lower()
+        mapa = self.construir_mapa_reemplazo(datos, tipo)
 
+        try:
+            docx_reemplazado = self.reemplazar_placeholders_docx(docx_bytes, mapa)
+            pdf_lo = self.convertir_docx_a_pdf_libreoffice(docx_reemplazado)
+            if pdf_lo:
+                return pdf_lo
+        except Exception as e_in_place:
+            logger.warning(
+                "[ConstanciaActivacionPdf] Fallback a ReportLab por error en conversión DOCX->PDF: %s",
+                e_in_place,
+            )
+
+        try:
             with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
                 doc_xml = zf.read("word/document.xml")
                 doc_rels = self._load_part_rels(zf, "word/document.xml")

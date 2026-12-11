@@ -2061,7 +2061,8 @@ class TarjetasRepository:
                         asyncio.create_task(despachar_correo_activacion(
                             correo=correo_tit,
                             nombre=nombre_tit,
-                            hash_sha256=hash_calc
+                            hash_sha256=hash_calc,
+                            tipo_asociado=data.get("tipo_asociado")
                         ))
                     except Exception as e_mail:
                         print(f"[TarjetasRepository] Warning: No se pudo despachar correo de activación para contador {new_id}: {e_mail}")
@@ -2164,7 +2165,8 @@ class TarjetasRepository:
                         asyncio.create_task(despachar_correo_activacion(
                             correo=correo_tit,
                             nombre=nombre_tit,
-                            hash_sha256=hash_calc
+                            hash_sha256=hash_calc,
+                            tipo_asociado=data.get("tipo_asociado")
                         ))
                     except Exception as e_mail:
                         print(f"[TarjetasRepository] Warning: No se pudo despachar correo de activación para sociedad {new_id}: {e_mail}")
@@ -3843,7 +3845,7 @@ class TarjetasRepository:
                     """,
                     (tarjeta_id, nuevo_estado, desc)
                 )
-                if nuevo_estado in ("Inactiva", "Cancelada"):
+                if nuevo_estado == "Inactiva":
                     await cursor.execute(
                         "UPDATE tn_tarjetavirtual_dispositivos SET estado = 'inactivo' WHERE tarjeta_id = %s AND tipo_tarjeta = %s",
                         (tarjeta_id, tipo_tarjeta)
