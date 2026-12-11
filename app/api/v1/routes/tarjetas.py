@@ -196,7 +196,7 @@ async def export_tarjeta_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Disposition": _build_content_disposition(filename, disposition),
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
             "Expires": "0"
@@ -243,7 +243,7 @@ async def export_constancia_activacion_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Disposition": _build_content_disposition(filename, disposition),
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
             "Expires": "0"
@@ -900,6 +900,28 @@ def _validar_permiso_plantilla(auth_ctx: AuthContext, tipo_tarjeta: str) -> None
         auth_ctx.ensure_any_permission(PERMISSIONS.PLANT_ACT_CONTADORES)
 
 
+def _build_content_disposition(filename: str, disposition: str = "attachment") -> str:
+    """Construye un header Content-Disposition RFC 5987 seguro para nombres con tildes o Unicode."""
+    import unicodedata
+    from urllib.parse import quote
+
+    clean = (
+        str(filename or "archivo")
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace('"', "")
+        .strip()
+        or "archivo"
+    )
+    ascii_norm = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
+    ascii_fallback = (
+        "".join(c if (32 <= ord(c) < 127 and c not in '\\/"') else "_" for c in ascii_norm).strip(" _")
+        or "archivo"
+    )
+    utf8_encoded = quote(clean, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+
 @router.get("/plantilla-activacion/palabras-clave")
 async def get_palabras_clave_plantilla_activacion(
     tipo_tarjeta: str = Query("contadores", description="Tipo de plantilla ('contadores' o 'sociedades')"),
@@ -920,7 +942,7 @@ async def descargar_formato_ejemplo_plantilla_activacion(
         content=docx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": _build_content_disposition(filename, "attachment"),
             "Cache-Control": "no-cache, no-store, must-revalidate",
         },
     )
@@ -956,7 +978,7 @@ async def descargar_plantilla_activacion_por_id(
         content=docx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": _build_content_disposition(filename, "attachment"),
             "Cache-Control": "no-cache, no-store, must-revalidate",
         },
     )
