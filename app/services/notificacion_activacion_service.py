@@ -48,10 +48,33 @@ async def resolver_url_puente_nx9(client_id: Optional[int] = None) -> Tuple[str,
     return bridge_base, host_header
 
 
+def _es_primera_vez(tipo_asociado: Optional[str]) -> bool:
+    """
+    Determina si el tipo_asociado en BD corresponde a Primera vez (contador o sociedad).
+    Los demás casos (duplicado, modificación, sustitución, renovación, etc.) retornan False.
+    """
+    raw = str(tipo_asociado or "").strip()
+    if not raw:
+        return True
+    norm = (
+        raw.lower()
+        .replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+        .replace(" ", "")
+        .replace("_", "")
+        .replace("-", "")
+    )
+    return norm.startswith("primeravez")
+
+
 async def despachar_correo_activacion(
     correo: str,
     nombre: str,
-    hash_sha256: str
+    hash_sha256: str,
+    tipo_asociado: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Genera el QR del hash y despacha la petición al endpoint de NX9:
@@ -81,7 +104,9 @@ async def despachar_correo_activacion(
     payload = {
         "correo": correo.strip(),
         "nombre": nombre.strip() if nombre else "Usuario",
-        "qr_base64": qr_base64
+        "qr_base64": qr_base64,
+        "tipo_asociado": str(tipo_asociado or "").strip(),
+        "es_primera_vez": _es_primera_vez(tipo_asociado),
     }
 
     try:
