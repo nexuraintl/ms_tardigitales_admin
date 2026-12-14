@@ -2382,12 +2382,43 @@ class TarjetasRepository:
                             params.append(foto_val)
                             campos_modificados.append("foto")
 
+                    # Regla de negocio: si el estado del registro (contador/sociedad) es CANCELADO o FALLECIDO,
+                    # el estado de la tarjeta debe pasar automáticamente a 'Cancelada'.
+                    col_estado_reg = "estado_sociedad" if tipo_norm == "sociedades" else "estado_contador"
+                    estado_reg_efectivo = (
+                        clean_val(data_jcc.get(col_estado_reg))
+                        or clean_val(actual.get(col_estado_reg))
+                        or ""
+                    ).upper()
+                    es_registro_cancelado_o_fallecido = (
+                        "CANCELAD" in estado_reg_efectivo or "FALLEC" in estado_reg_efectivo
+                    )
+                    estado_tarjeta_actual = (clean_val(actual.get("estado")) or "").strip()
+                    se_cancelo_tarjeta = False
+                    if es_registro_cancelado_o_fallecido and estado_tarjeta_actual.lower() != "cancelada":
+                        set_clauses.append("estado = %s")
+                        params.append("Cancelada")
+                        campos_modificados.append("estado")
+                        se_cancelo_tarjeta = True
+
                     hubo_cambio = len(campos_modificados) > 0
                     hubo_cambio_publico = any(c in campos_publicos for c in campos_modificados)
 
                     if set_clauses:
                         update_sql = f"UPDATE {tabla} SET {', '.join(set_clauses)} WHERE id = %s"
                         await cursor.execute(update_sql, tuple(params + [tarjeta_id]))
+
+                    if se_cancelo_tarjeta:
+                        novedad_label = "FALLECIDO" if "FALLEC" in estado_reg_efectivo else "CANCELADO"
+                        desc_cancel = f"Cancelada por cambio de estado de registro en MYJCC a {novedad_label}"
+                        await cursor.execute(
+                            """
+                            INSERT INTO tn_tarjetavirtual_estados_historial
+                                (tarjeta_id, estado, descripcion, fecha, realizado_por)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (tarjeta_id, "Cancelada", desc_cancel, fecha_sql, usuario_limpio),
+                        )
 
                     hist_id = None
                     auditoria_resp = None
