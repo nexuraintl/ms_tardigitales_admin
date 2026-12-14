@@ -14,7 +14,9 @@ import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
+
+COLOMBIA_TZ = timezone(timedelta(hours=-5))
 from typing import Dict, Any, Optional, List, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
@@ -255,14 +257,15 @@ class ConstanciaActivacionPdfService:
             return cls._format_datetime(v, empty_default="")
 
         consecutivo = datos.get("consecutivo_soporte_activacion") or datos.get("consecutivo")
-        anio_act = datetime.now().year
+        ahora_co = datetime.now(COLOMBIA_TZ)
+        anio_act = ahora_co.year
         f_act_raw = datos.get("fecha_activacion")
         if f_act_raw:
             m_yr = re.search(r"(20\d{2})", str(f_act_raw))
             if m_yr:
                 anio_act = int(m_yr.group(1))
         numero_soporte = f"ACT-{anio_act}-{int(consecutivo):06d}" if consecutivo else ""
-        fecha_gen = datetime.now().strftime("%d/%m/%Y – %H:%M:%S")
+        fecha_gen = ahora_co.strftime("%d/%m/%Y – %H:%M:%S")
 
         if is_soc:
             return {
@@ -1427,9 +1430,10 @@ class ConstanciaActivacionPdfService:
 
         no_expd = str(datos.get("no_expd") or "-").strip()
         consecutivo = datos.get("consecutivo_soporte_activacion") or datos.get("consecutivo")
-        soporte_num = f"ACT-{datetime.now().year}-{int(consecutivo):06d}" if consecutivo else "Sin consecutivo"
+        ahora_co = datetime.now(COLOMBIA_TZ)
+        soporte_num = f"ACT-{ahora_co.year}-{int(consecutivo):06d}" if consecutivo else "Sin consecutivo"
 
-        fecha_gen = datetime.now().strftime("%d/%m/%Y – %H:%M:%S")
+        fecha_gen = ahora_co.strftime("%d/%m/%Y – %H:%M:%S")
         fecha_emision = self._format_datetime(datos.get("fecha_emision"))
         fecha_activacion = self._format_datetime(datos.get("fecha_activacion"))
 
