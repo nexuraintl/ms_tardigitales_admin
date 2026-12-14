@@ -531,7 +531,8 @@ class TarjetasService:
             )
 
         if existe_contador:
-            if str(tipo_asociado_key or "").strip().lower() == "duplicado":
+            tipo_dest_cont = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
+            if tipo_dest_cont == "duplicado":
                 try:
                     res_dup = await self.engine.procesar_duplicado_existente(
                         documento_o_nit=str(no_documento or documento),
@@ -540,13 +541,15 @@ class TarjetasService:
                         client_id=client_id,
                         usuario="admin",
                         ip="127.0.0.1",
-                        origen="MANUAL"
+                        origen="MANUAL",
+                        tipo_destino="duplicado",
+                        no_expd=item.get("no_expd") or item.get("NO_EXPD")
                     )
                 except Exception as dup_err:
                     print(f"[TarjetasService] Error actualizando contador a duplicado: {dup_err}")
                     raise PipelineException(
                         etapa="TABLA_PRINCIPAL",
-                        mensaje="Error al guardar la actualización de Primera vez a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        mensaje="Error al guardar la actualización a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
                         detalle_tecnico=str(dup_err),
                         cliente_id=client_id,
                         tabla_afectada="tn_tarjetavirtual_contadores",
@@ -559,7 +562,7 @@ class TarjetasService:
                         "id": res_dup.get("tarjeta_id"),
                         "actualizado_duplicado": True,
                         "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
-                        "message": "Registro de contador actualizado de Primera vez a Duplicado exitosamente."
+                        "message": "Registro de contador actualizado a Duplicado exitosamente."
                     }
 
                 if res_dup.get("ya_es_duplicado"):
@@ -686,7 +689,9 @@ class TarjetasService:
             )
 
         if existe_sociedad:
-            if str(tipo_asociado_key or "").strip().lower() == "duplicado":
+            tipo_dest_soc = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
+            if tipo_dest_soc in ("duplicado", "modificacion"):
+                lbl_dest_soc = "Modificación" if tipo_dest_soc == "modificacion" else "Duplicado"
                 try:
                     res_dup = await self.engine.procesar_duplicado_existente(
                         documento_o_nit=str(nit or documento),
@@ -695,13 +700,15 @@ class TarjetasService:
                         client_id=client_id,
                         usuario="admin",
                         ip="127.0.0.1",
-                        origen="MANUAL"
+                        origen="MANUAL",
+                        tipo_destino=tipo_dest_soc,
+                        no_expd=item.get("no_expd") or item.get("NO_EXPD")
                     )
                 except Exception as dup_err:
-                    print(f"[TarjetasService] Error actualizando sociedad a duplicado: {dup_err}")
+                    print(f"[TarjetasService] Error actualizando sociedad a {tipo_dest_soc}: {dup_err}")
                     raise PipelineException(
                         etapa="TABLA_PRINCIPAL",
-                        mensaje="Error al guardar la actualización de Primera vez a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        mensaje=f"Error al guardar la actualización a {lbl_dest_soc}. Se conservó el registro anterior sin confirmar a MyJCC.",
                         detalle_tecnico=str(dup_err),
                         cliente_id=client_id,
                         tabla_afectada="tn_tarjetavirtual_sociedades",
@@ -714,7 +721,7 @@ class TarjetasService:
                         "id": res_dup.get("tarjeta_id"),
                         "actualizado_duplicado": True,
                         "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
-                        "message": "Registro de sociedad actualizado de Primera vez a Duplicado exitosamente."
+                        "message": f"Registro de sociedad actualizado a {lbl_dest_soc} exitosamente."
                     }
 
                 if res_dup.get("ya_es_duplicado"):

@@ -110,21 +110,25 @@ class SchedulerService:
                     # Filtrar contadores que ya cuentan con tarjeta emitida en el sistema
                     docs = await self.repository.filter_unregistered_accountants(docs_todos, cid)
 
-                    # HU Actualización de Primera vez a Duplicado desde MyJCC
+                    # HU Actualización de tipo en registros existentes (Contadores: Primera vez/Sustitución -> Duplicado)
                     if tipo == "duplicado":
                         docs_nuevos_set = set(docs)
                         docs_existentes = [d for d in docs_todos if d not in docs_nuevos_set]
                         actualizados_dup_cont = 0
                         for doc_ex in docs_existentes:
+                            item_ex = precargados_map.get(doc_ex)
+                            expd_ex = (item_ex.get("no_expd") or item_ex.get("NO_EXPD")) if isinstance(item_ex, dict) else None
                             try:
                                 res_dup = await self.engine.procesar_duplicado_existente(
                                     documento_o_nit=doc_ex,
                                     tipo_tarjeta="contadores",
-                                    item_jcc=precargados_map.get(doc_ex),
+                                    item_jcc=item_ex,
                                     client_id=cid,
                                     usuario="Sistema Programado",
                                     ip="127.0.0.1",
-                                    origen="AUTOMATICO"
+                                    origen="AUTOMATICO",
+                                    tipo_destino="duplicado",
+                                    no_expd=expd_ex
                                 )
                                 if res_dup.get("actualizado"):
                                     actualizados_dup_cont += 1
@@ -264,14 +268,15 @@ class SchedulerService:
                     # Filtrar sociedades que ya cuentan con tarjeta en el sistema (por raíz de NIT, DV o expediente)
                     pendientes = await self.repository.filter_unregistered_societies(disponibles, cid)
 
-                    # HU Actualización de Primera vez a Duplicado desde MyJCC
-                    if tipo == "duplicado":
+                    # HU Actualización de tipo en registros existentes (Sociedades: Primera vez -> Duplicado | Duplicado -> Modificación)
+                    if tipo in ("duplicado", "modificacion"):
                         pendientes_ids = {id(x) for x in pendientes}
                         existentes_items = [x for x in disponibles if id(x) not in pendientes_ids]
                         actualizados_dup_soc = 0
                         for item_ex in existentes_items:
                             nit_ex = str(item_ex.get("nit") or item_ex.get("NIT", "")).strip()
-                            if not nit_ex:
+                            expd_ex = item_ex.get("no_expd") or item_ex.get("NO_EXPD")
+                            if not nit_ex and not expd_ex:
                                 continue
                             try:
                                 res_dup = await self.engine.procesar_duplicado_existente(
@@ -281,25 +286,27 @@ class SchedulerService:
                                     client_id=cid,
                                     usuario="Sistema Programado",
                                     ip="127.0.0.1",
-                                    origen="AUTOMATICO"
+                                    origen="AUTOMATICO",
+                                    tipo_destino=tipo,
+                                    no_expd=expd_ex
                                 )
                                 if res_dup.get("actualizado"):
                                     actualizados_dup_soc += 1
                                     resumen["actualizados_duplicado"] += 1
                                     resumen["procesados_sociedades"] += 1
                             except Exception as dup_soc_err:
-                                logger.error(f"[SchedulerService] Error actualizando duplicado sociedad {nit_ex}: {dup_soc_err}")
+                                logger.error(f"[SchedulerService] Error actualizando {tipo} sociedad {nit_ex or expd_ex}: {dup_soc_err}")
                                 resumen["errores"] += 1
-                                resumen["errores_detalle"].append(f"Sociedad duplicado {nit_ex}: {str(dup_soc_err)}")
+                                resumen["errores_detalle"].append(f"Sociedad {tipo} {nit_ex or expd_ex}: {str(dup_soc_err)}")
 
                         if actualizados_dup_soc > 0:
                             resumen["detalles"].append({
                                 "tipo": tipo,
                                 "tipo_tarjeta": "sociedades",
                                 "total_actualizados_duplicado": actualizados_dup_soc,
-                                "estado": "DUPLICADOS_ACTUALIZADOS"
+                                "estado": "TRANSICIONES_ACTUALIZADAS"
                             })
-                            logger.info(f"[SchedulerService] {actualizados_dup_soc} sociedades actualizadas de Primera vez a Duplicado.")
+                            logger.info(f"[SchedulerService] {actualizados_dup_soc} sociedades actualizadas a {tipo}.")
 
                     if not pendientes:
                         logger.info(f"[SchedulerService] Sociedades ({tipo}): Los {len(disponibles)} registros reportados por JCC ya cuentan con tarjeta emitida. Omitiendo creación de lote.")
