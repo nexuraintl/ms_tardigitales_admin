@@ -169,10 +169,26 @@ class PdfGeneratorService:
 
     @classmethod
     def _prepare_signature(cls, raw_bytes: bytes) -> str:
-        """Compone la firma con transparencia (RGBA, P+tRNS, LA, RGB+tRNS) sobre el color de fondo exacto #E8E8E8."""
+        """Recorta márgenes transparentes, centra proporcionalmente la firma y la compone sobre #E8E8E8."""
         im = PILImage.open(io.BytesIO(raw_bytes)).convert("RGBA")
-        bg = PILImage.new("RGBA", im.size, (232, 232, 232, 255))
-        composed = PILImage.alpha_composite(bg, im).convert("RGB")
+        bbox = im.getbbox()
+        if bbox:
+            im = im.crop(bbox)
+
+        canvas_w, canvas_h = 549, 265  # 4x del espacio 137.313 x 66.2559 pt
+        pad_x, pad_y = 12, 8
+        im = PILImageOps.contain(
+            im,
+            (canvas_w - pad_x * 2, canvas_h - pad_y * 2),
+            method=PILImage.Resampling.LANCZOS,
+        )
+
+        bg = PILImage.new("RGBA", (canvas_w, canvas_h), (232, 232, 232, 255))
+        offset_x = (canvas_w - im.width) // 2
+        offset_y = (canvas_h - im.height) // 2
+        layer = PILImage.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        layer.paste(im, (offset_x, offset_y))
+        composed = PILImage.alpha_composite(bg, layer).convert("RGB")
 
         buf = io.BytesIO()
         composed.save(buf, format="PNG")
@@ -363,11 +379,19 @@ class PdfGeneratorService:
             svg
         )
 
-        # Ajuste de Director General y Cargo si vienen en branding
-        if tarjeta.get("nombre_director"):
-            svg = svg.replace(">SANDRA MILENA BARRIOS PULIDO<", f">{tarjeta['nombre_director']}<")
-        if tarjeta.get("cargo_director"):
-            svg = svg.replace(">DIRECTOR GENERAL<", f">{tarjeta['cargo_director']}<")
+        # Ajuste y centrado exacto (x="306", text-anchor="middle") de Director General y Cargo
+        val_director = str(tarjeta.get("nombre_director") or "SANDRA MILENA BARRIOS PULIDO").strip()
+        val_cargo = str(tarjeta.get("cargo_director") or "DIRECTOR GENERAL").strip()
+        svg = re.sub(
+            r'<text[^>]*>\s*<tspan[^>]*>SANDRA MILENA BARRIOS PULIDO</tspan>\s*</text>',
+            f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12" font-weight="bold" letter-spacing="0em"><tspan x="306" y="653.16">{val_director}</tspan></text>',
+            svg
+        )
+        svg = re.sub(
+            r'<text[^>]*>\s*<tspan[^>]*>DIRECTOR GENERAL</tspan>\s*</text>',
+            f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="8" letter-spacing="0em"><tspan x="306" y="673.12">{val_cargo}</tspan></text>',
+            svg
+        )
 
         # Ajuste del pie legal para tarjetas de sociedades (Entidad prestadora de servicios contables)
         if tipo_tarjeta == "sociedades":
