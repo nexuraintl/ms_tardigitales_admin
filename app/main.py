@@ -1,3 +1,4 @@
+import traceback
 import pymysql
 import aiomysql
 from fastapi import FastAPI, APIRouter, Request, status
@@ -59,6 +60,26 @@ async def aiomysql_exception_handler(request: Request, exc: aiomysql.Error):
                 "codigo_error": 3899,
                 "etapa": "ERROR_DESCONOCIDO_MYSQL",
                 "mensaje": "Se produjo un error no controlado en la base de datos MySQL asíncrona.",
+                "detalle_tecnico": str(exc),
+                "tipo_excepcion": error_cls
+            }
+        },
+    )
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    error_cls = type(exc).__name__
+    print(f"[Global Handler] Error interno no controlado ({error_cls}) en {request.method} {request.url.path}: {exc}")
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "status": "error",
+            "code": 500,
+            "error": {
+                "codigo_error": 3898,
+                "etapa": "ERROR_INTERNO_NO_CONTROLADO",
+                "mensaje": "Se produjo un error interno no controlado en el microservicio.",
                 "detalle_tecnico": str(exc),
                 "tipo_excepcion": error_cls
             }
