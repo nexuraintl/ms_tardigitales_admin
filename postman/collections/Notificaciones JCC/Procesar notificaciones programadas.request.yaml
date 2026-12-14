@@ -1,0 +1,13 @@
+$kind: http-request
+name: Procesar notificaciones programadas
+url: "{{base_url}}/notificaciones/procesar-programadas?client_id={{client_id}}"
+method: POST
+headers:
+  - key: X-Scheduler-Secret
+    value: "{{scheduler_secret}}"
+    description: Opcional si SCHEDULER_SECRET no está definido en el servidor
+queryParams:
+  - key: client_id
+    value: "{{client_id}}"
+    description: ID de la entidad cliente
+order: 1000

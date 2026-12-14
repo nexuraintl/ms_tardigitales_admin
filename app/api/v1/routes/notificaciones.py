@@ -1,89 +1,115 @@
-from fastapi import APIRouter, Query, HTTPException
-from typing import List
-import aiomysql
-from app.core.database import get_client_connection
-from app.schemas.notificaciones import NotificationResponse, NotificationCreate
+import os
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Path, Body, status
+from typing import List, Dict, Any, Optional
+from app.services.notificaciones_service import NotificacionesService
+from app.schemas.notificaciones_schema import NotificacionCreateSchema
+from app.constants import DEFAULT_CLIENT_ID
+from app.core.permissions import PERMISSIONS, require_permission
 
 router = APIRouter()
+service = NotificacionesService()
 
-@router.get("/notificaciones", response_model=List[NotificationResponse])
-async def get_notificaciones(client_id: int = Query(...)):
-    connection = await get_client_connection(client_id)
-    
-    try:
-        async with connection.cursor(aiomysql.DictCursor) as cursor:
-            query = """
-                SELECT id, titulo, canal, audiencia, destinatarios, fecha, estado, creado_por, mensaje 
-                FROM tn_tarjetavirtual_notificaciones 
-                ORDER BY id ASC;
-            """
-            await cursor.execute(query)
-            records = await cursor.fetchall()
-            
-            mapped_records = []
-            for row in records:
-                mapped_records.append({
-                    "id": row["id"],
-                    "titulo": row["titulo"],
-                    "canal": row["canal"],
-                    "audiencia": row["audiencia"],
-                    "destinatarios": row["destinatarios"],
-                    "fecha": row["fecha"],
-                    "estado": row["estado"],
-                    "creadoPor": row["creado_por"],
-                    "mensaje": row["mensaje"]
-                })
-            return mapped_records
-            
-    except Exception as e:
-        print(f"Error al consultar notificaciones: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail="Error al realizar la consulta en la base de datos."
-        )
-    finally:
-        connection.close()
-
-@router.post("/notificaciones", status_code=201, response_model=NotificationResponse)
-async def create_notification(data: NotificationCreate):
-    connection = await get_client_connection(data.client_id)
-    try:
-        async with connection.cursor() as cursor:
-            query = """
-                INSERT INTO tn_tarjetavirtual_notificaciones (
-                    titulo, canal, audiencia, destinatarios, fecha, estado, creado_por, mensaje
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
-            """
-            params = (
-                data.titulo,
-                data.canal,
-                data.audiencia,
-                data.destinatarios,
-                data.fecha,
-                data.estado,
-                data.creadoPor,
-                data.mensaje
+@router.get(
+    "/list",
+    response_model=List[Dict[str, Any]],
+    dependencies=[
+        Depends(
+            require_permission(
+                PERMISSIONS.NOTIF_HISTORIAL,
+                PERMISSIONS.REP_NOTIFICACIONES,
             )
-            await cursor.execute(query, params)
-            new_id = cursor.lastrowid
-            
-            return {
-                "id": new_id,
-                "titulo": data.titulo,
-                "canal": data.canal,
-                "audiencia": data.audiencia,
-                "destinatarios": data.destinatarios,
-                "fecha": data.fecha,
-                "estado": data.estado,
-                "creadoPor": data.creadoPor,
-                "mensaje": data.mensaje
-            }
-    except Exception as e:
-        print(f"Error al crear notificación: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error al registrar la notificación en la base de datos."
         )
-    finally:
-        connection.close()
+    ],
+)
+async def list_notificaciones(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    canal: Optional[str] = Query(None, description="Filtrar por canal: Push, Alerta estándar, Notificación interna"),
+    estado: Optional[str] = Query(None, description="Filtrar por estado: Entregada, Programada, Fallida, En proceso"),
+    audiencia: Optional[str] = Query(None, description="Filtrar por audiencia: Todos, Contadores, Sociedades"),
+    texto: Optional[str] = Query(None, description="Búsqueda por texto en título o mensaje"),
+    limit: int = Query(100, ge=1, le=500, description="Cantidad máxima de registros a retornar"),
+    offset: int = Query(0, ge=0, description="Desplazamiento / paginación")
+):
+    """
+    Retorna el historial de notificaciones enviadas y programadas (HU-JCC-020).
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    return await service.list_notificaciones(
+        client_id=cid,
+        canal=canal,
+        estado=estado,
+        audiencia=audiencia,
+        texto=texto,
+        limit=limit,
+        offset=offset
+    )
 
+@router.post(
+    "/create",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.NOTIF_NUEVA))],
+)
+async def create_notificacion(
+    payload: NotificacionCreateSchema = Body(..., description="Datos de la notificación a crear"),
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+):
+    """
+    Registra una nueva notificación personalizada (HU-JCC-020).
+    Soporta canales Push, Alerta estándar y Notificación interna, así como envíos inmediatos y programados.
+    """
+    cid = client_id or payload.client_id or DEFAULT_CLIENT_ID
+    return await service.create_notificacion(payload, cid)
+
+@router.post(
+    "/sincronizar-topics",
+    dependencies=[Depends(require_permission(PERMISSIONS.NOTIF_NUEVA))],
+)
+async def sincronizar_topics_fcm(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+):
+    """
+    Sincroniza (backfill) todos los tokens FCM activos en BD hacia los topics
+    jcc_todos, jcc_contadores y jcc_sociedades.
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    return await service.sincronizar_topics_dispositivos(cid)
+
+@router.post("/procesar-programadas")
+async def procesar_notificaciones_programadas(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Google Cloud Scheduler para despachar
+    notificaciones programadas vencidas respetando rango horario, max_diario y recurrencias.
+    """
+    from app.core.db_config import get_config_secret
+    cid = client_id or DEFAULT_CLIENT_ID
+    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
+    if expected_secret and x_scheduler_secret != expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Header X-Scheduler-Secret inválido o ausente.",
+        )
+    return await service.procesar_notificaciones_programadas(cid)
+
+@router.get(
+    "/{id}",
+    dependencies=[
+        Depends(
+            require_permission(
+                PERMISSIONS.NOTIF_HISTORIAL,
+                PERMISSIONS.REP_NOTIFICACIONES,
+            )
+        )
+    ],
+)
+async def get_notificacion_detalle(
+    id: int = Path(..., description="ID único de la notificación"),
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+):
+    """
+    Retorna el detalle completo de una notificación por su ID.
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    return await service.get_notificacion(id, cid)

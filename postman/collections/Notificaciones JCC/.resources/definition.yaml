@@ -1,0 +1,22 @@
+$kind: collection
+description: |-
+  Colección para ejecución manual y mantenimiento del módulo de Notificaciones (`ms_tardigitales_admin`).
+
+  ### Variables
+  - `base_url`: URL base del API de administración (por defecto entorno local `http://local-jcc.nexura.com.co/apig/tardigitales/admin`; cambiar según QA/preprod/prod).
+  - `client_id`: ID de la entidad cliente (`20001`).
+  - `scheduler_secret`: Valor de `SCHEDULER_SECRET` para el header `X-Scheduler-Secret` (dejar vacío si la variable no está configurada en el ambiente).
+  - `bearer_token`: Token JWT de administrador (solo requerido por `/sincronizar-topics`).
+variables:
+  - key: base_url
+    value: "http://local-jcc.nexura.com.co/apig/tardigitales/admin"
+    description: URL base del microservicio admin de tarjetas digitales
+  - key: client_id
+    value: "20001"
+    description: ID de la entidad cliente
+  - key: scheduler_secret
+    value: ""
+    description: Secreto del header X-Scheduler-Secret (si SCHEDULER_SECRET está configurado)
+  - key: bearer_token
+    value: ""
+    description: Token Bearer de administrador para endpoints protegidos

@@ -1,0 +1,13 @@
+$kind: http-request
+name: Sincronizar topics FCM
+url: "{{base_url}}/notificaciones/sincronizar-topics?client_id={{client_id}}"
+method: POST
+headers:
+  - key: Authorization
+    value: "Bearer {{bearer_token}}"
+    description: Token JWT con permiso NOTIF_NUEVA
+queryParams:
+  - key: client_id
+    value: "{{client_id}}"
+    description: ID de la entidad cliente
+order: 2000
