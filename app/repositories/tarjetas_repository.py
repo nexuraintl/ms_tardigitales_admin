@@ -4039,9 +4039,9 @@ class TarjetasRepository:
                         SUM(CASE WHEN LOWER(estado) = 'activa' THEN 1 ELSE 0 END) as activa,
                         SUM(CASE WHEN LOWER(estado) = 'emitida' THEN 1 ELSE 0 END) as emitida,
                         SUM(CASE WHEN LOWER(estado) = 'cancelada' THEN 1 ELSE 0 END) as cancelada,
-                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) = 'activo' THEN 1 ELSE 0 END) as reg_activo,
-                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) = 'cancelada' THEN 1 ELSE 0 END) as reg_cancelada,
-                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) = 'fallecido' THEN 1 ELSE 0 END) as reg_fallecido,
+                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) IN ('activo', 'activa') THEN 1 ELSE 0 END) as reg_activo,
+                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) IN ('cancelado', 'cancelada') THEN 1 ELSE 0 END) as reg_cancelada,
+                        SUM(CASE WHEN LOWER(IFNULL(estado_contador, '')) IN ('fallecido', 'fallecida') THEN 1 ELSE 0 END) as reg_fallecido,
                         DATE_FORMAT(MAX(fecha_emision), '%%d/%%m/%%Y %%h:%%i %%p') as ultima_fecha
                     FROM tn_tarjetavirtual_contadores
                     {clause_cont}
@@ -4068,8 +4068,8 @@ class TarjetasRepository:
                         SUM(CASE WHEN LOWER(estado) = 'activa' THEN 1 ELSE 0 END) as activa,
                         SUM(CASE WHEN LOWER(estado) = 'emitida' THEN 1 ELSE 0 END) as emitida,
                         SUM(CASE WHEN LOWER(estado) = 'cancelada' THEN 1 ELSE 0 END) as cancelada,
-                        SUM(CASE WHEN LOWER(IFNULL(estado_sociedad, '')) = 'activo' THEN 1 ELSE 0 END) as reg_activo,
-                        SUM(CASE WHEN LOWER(IFNULL(estado_sociedad, '')) = 'cancelada' THEN 1 ELSE 0 END) as reg_cancelada,
+                        SUM(CASE WHEN LOWER(IFNULL(estado_sociedad, '')) IN ('activo', 'activa') THEN 1 ELSE 0 END) as reg_activo,
+                        SUM(CASE WHEN LOWER(IFNULL(estado_sociedad, '')) IN ('cancelado', 'cancelada') THEN 1 ELSE 0 END) as reg_cancelada,
                         0 as reg_fallecido,
                         DATE_FORMAT(MAX(fecha_emision), '%%d/%%m/%%Y %%h:%%i %%p') as ultima_fecha
                     FROM tn_tarjetavirtual_sociedades
