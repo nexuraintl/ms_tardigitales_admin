@@ -6,7 +6,7 @@ from typing import Dict, Any, Optional, List
 from app.services.auditoria_service import AuditoriaService
 from app.repositories.tarjetas_repository import TarjetasRepository
 from app.constants import DEFAULT_CLIENT_ID
-from app.core.db_config import get_config_secret, get_jcc_api_base_url
+from app.core.db_config import get_config_secret, get_jcc_api_base_url, get_php_bridge_url
 
 logger = logging.getLogger("jcc_client")
 
@@ -609,45 +609,60 @@ class JccClient:
         Consulta las novedades del bloque dinámico (bloqueDynamic) desde el CMS nx9.
         Endpoint puente: GET /api/TarjetasDigitales/infoBloqueNovedades
         """
-        url = f"{PROD_BASE_URL}/infoBloqueNovedades"
-        self.last_url = url
-        self.last_metodo = "GET"
-
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": "ms_tardigitales_admin/2.0"
-        }
-        if "host.docker.internal" in url or "localhost" in url or "127.0.0.1" in url:
-            headers["Host"] = "local-jcc.nexura.com.co"
-
+        resolved_client_id = client_id or DEFAULT_CLIENT_ID
         try:
+            base_url, host_header = await get_php_bridge_url(resolved_client_id)
+            url = f"{base_url}/infoBloqueNovedades"
+            self.last_url = url
+            self.last_metodo = "GET"
+
+            headers = {
+                "Accept": "application/json",
+                "User-Agent": "ms_tardigitales_admin/2.0",
+            }
+            if host_header:
+                headers["Host"] = host_header
+
             async with httpx.AsyncClient(timeout=10.0, verify=False, follow_redirects=True) as client:
                 response = await client.get(url, headers=headers)
 
             if response.status_code == 200:
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as json_err:
+                    logger.error(f"[JccClient] Respuesta no JSON del CMS nx9 al consultar novedades: {json_err}")
+                    return {
+                        "status": "error",
+                        "code": 502,
+                        "message": "El servidor CMS nx9 devolvió una respuesta inválida al consultar novedades.",
+                        "detalle_tecnico": str(json_err),
+                        "data": [],
+                    }
             elif response.status_code == 404:
                 return {
                     "status": "error",
                     "code": 404,
                     "message": "Bloque de novedades no encontrado o no configurado en el CMS nx9.",
-                    "data": []
+                    "data": [],
                 }
             elif response.status_code == 422:
-                err_data = response.json() if "application/json" in response.headers.get("content-type", "") else {}
+                try:
+                    err_data = response.json() if "application/json" in response.headers.get("content-type", "") else {}
+                except ValueError:
+                    err_data = {}
                 msg = err_data.get("message", "El bloque configurado en nx9 no es de tipo bloqueDynamic o su formato es inválido.")
                 return {
                     "status": "error",
                     "code": 422,
                     "message": msg,
-                    "data": []
+                    "data": [],
                 }
             else:
                 return {
                     "status": "error",
                     "code": response.status_code,
                     "message": f"Error del servidor CMS nx9 al consultar novedades (HTTP {response.status_code}).",
-                    "data": []
+                    "data": [],
                 }
         except Exception as e:
             logger.error(f"[JccClient] Error de conexión al consultar novedades en CMS nx9: {e}")
@@ -655,6 +670,7 @@ class JccClient:
                 "status": "error",
                 "code": 503,
                 "message": f"No fue posible conectar con el servidor CMS nx9 para obtener las novedades: {str(e)}",
-                "data": []
+                "detalle_tecnico": str(e),
+                "data": [],
             }
 
