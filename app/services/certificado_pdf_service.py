@@ -10,6 +10,7 @@ import base64
 from datetime import datetime, date
 from typing import Dict, Any, List, Optional
 import qrcode
+from PIL import Image as PILImage
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from reportlab.lib import colors
@@ -37,18 +38,26 @@ class CertificadoPdfService:
 
     @staticmethod
     def _decode_firma_image(firma_raw: Any) -> Optional[ImageReader]:
-        """Decodifica una firma en base64 o bytes a ImageReader para ReportLab."""
+        """Decodifica una firma en base64 o bytes normalizando transparencia (P+tRNS, LA, RGBA) a PNG RGBA para ReportLab."""
         if not firma_raw:
             return None
         try:
+            raw_bytes: Optional[bytes] = None
             if isinstance(firma_raw, bytes):
-                return ImageReader(io.BytesIO(firma_raw))
-            if isinstance(firma_raw, str):
+                raw_bytes = firma_raw
+            elif isinstance(firma_raw, str):
                 s = firma_raw.strip()
                 if "," in s:
                     s = s.split(",", 1)[1]
-                b = base64.b64decode(s)
-                return ImageReader(io.BytesIO(b))
+                raw_bytes = base64.b64decode(s)
+            if not raw_bytes:
+                return None
+
+            im = PILImage.open(io.BytesIO(raw_bytes)).convert("RGBA")
+            out = io.BytesIO()
+            im.save(out, format="PNG")
+            out.seek(0)
+            return ImageReader(out)
         except Exception as e:
             print(f"[CertificadoPdfService] Aviso decodificando firma dinámica: {e}")
             return None
