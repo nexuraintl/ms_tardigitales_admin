@@ -21,37 +21,49 @@ class EmisionEngineService:
         client_id: Optional[int] = None,
         usuario: str = "Sistema Programado",
         ip: Optional[str] = "127.0.0.1",
-        origen: str = "AUTOMATICO"
+        origen: str = "AUTOMATICO",
+        tipo_destino: str = "duplicado",
+        no_expd: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
-        HU Actualización de Primera vez a Duplicado desde MyJCC:
-        1. Valida elegibilidad previa (tipo_asociado='primeraVez' y estado='Activa').
+        HU Actualización de tipo en registros existentes desde MyJCC:
+        - Contadores: primeraVez -> duplicado | sustitucion -> duplicado
+        - Sociedades: primeraVez -> duplicado | duplicado -> modificacion
+        1. Valida elegibilidad previa por no_expd (fallback doc/NIT) con estado='Activa'.
         2. Obtiene los datos completos (incluyendo foto si faltaba) con cambiarEstado=False.
         3. Guarda atómicamente tipo, datos, historial de actualizaciones y Historial tipo.
         4. SOLO tras COMMIT exitoso confirma a MyJCC con cambiarEstado=True.
         """
         tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
         doc_raw = str(documento_o_nit or "").strip()
-        if not doc_raw:
+        expd_val = no_expd
+        if (expd_val is None or str(expd_val).strip() == "") and isinstance(item_jcc, dict):
+            expd_val = item_jcc.get("no_expd") or item_jcc.get("NO_EXPD") or item_jcc.get("EXPEDIENTE")
+        destino_canon = self.repository._normalizar_tipo_asociado_canon(tipo_destino or "duplicado")
+        if not doc_raw and not expd_val:
             return {"actualizado": False, "motivo": "documento_invalido"}
 
         elegibilidad = await self.repository.consultar_estado_elegibilidad_duplicado(
             documento_o_nit=doc_raw,
             tipo_tarjeta=tipo_norm,
-            client_id=client_id
+            client_id=client_id,
+            tipo_destino=destino_canon,
+            no_expd=expd_val
         )
         if not elegibilidad.get("encontrada"):
             return {"actualizado": False, "encontrada": False, "motivo": "no_existe"}
 
-        if elegibilidad.get("ya_es_duplicado"):
+        if elegibilidad.get("ya_es_duplicado") or elegibilidad.get("ya_tiene_tipo_destino"):
             return {
                 "actualizado": False,
                 "encontrada": True,
                 "tarjeta_id": elegibilidad.get("tarjeta_id"),
                 "ya_es_duplicado": True,
+                "ya_tiene_tipo_destino": True,
                 "estado_actual": elegibilidad.get("estado_actual"),
                 "tipo_actual": elegibilidad.get("tipo_actual"),
-                "motivo": "ya_es_duplicado"
+                "tipo_destino": destino_canon,
+                "motivo": f"ya_es_{destino_canon.lower()}"
             }
 
         if not elegibilidad.get("elegible"):
@@ -60,8 +72,10 @@ class EmisionEngineService:
                 "encontrada": True,
                 "tarjeta_id": elegibilidad.get("tarjeta_id"),
                 "ya_es_duplicado": False,
+                "ya_tiene_tipo_destino": False,
                 "estado_actual": elegibilidad.get("estado_actual"),
                 "tipo_actual": elegibilidad.get("tipo_actual"),
+                "tipo_destino": destino_canon,
                 "motivo": "no_cumple_condicion"
             }
 
@@ -70,11 +84,11 @@ class EmisionEngineService:
         foto_existente = datos_combinados.get("pdf") or datos_combinados.get("foto")
         requiere_consulta_individual = (not datos_combinados) or (not foto_existente or len(str(foto_existente).strip()) <= 50)
 
-        if requiere_consulta_individual:
+        if requiere_consulta_individual and doc_raw:
             consulta_ind = await self.jcc_client.consultar_registro(
                 documento=doc_raw,
                 tipo_tarjeta=tipo_norm,
-                tipo="duplicado",
+                tipo=destino_canon,
                 client_id=client_id,
                 cambiar_estado=False
             )
@@ -85,7 +99,7 @@ class EmisionEngineService:
                         "encontrada": True,
                         "tarjeta_id": elegibilidad.get("tarjeta_id"),
                         "es_error_conexion": True,
-                        "error": consulta_ind.get("error") or "Error de conexión con MyJCC al consultar Duplicado.",
+                        "error": consulta_ind.get("error") or f"Error de conexión con MyJCC al consultar {destino_canon}.",
                         "motivo": "error_conexion"
                     }
             elif consulta_ind and consulta_ind.get("encontrado") and consulta_ind.get("data"):
@@ -99,7 +113,7 @@ class EmisionEngineService:
                     "encontrada": True,
                     "tarjeta_id": elegibilidad.get("tarjeta_id"),
                     "motivo": "no_encontrado_en_myjcc",
-                    "error": (consulta_ind.get("error") if consulta_ind else None) or "No se encontró registro tipo Duplicado en MyJCC."
+                    "error": (consulta_ind.get("error") if consulta_ind else None) or f"No se encontró registro tipo {destino_canon} en MyJCC."
                 }
 
         # Paso 2: Guardado atómico en BD (tipo, datos, historial actualizaciones e Historial tipo)
@@ -110,7 +124,9 @@ class EmisionEngineService:
             usuario=usuario,
             ip=ip,
             client_id=client_id,
-            origen=origen
+            origen=origen,
+            tipo_destino=destino_canon,
+            no_expd=expd_val
         )
 
         if not res_guardado.get("actualizado"):
@@ -119,28 +135,29 @@ class EmisionEngineService:
         # Paso 3: SOLO tras COMMIT exitoso, confirmar a MyJCC con cambiarEstado=True
         confirmado_myjcc = False
         error_confirmacion = None
-        try:
-            resp_conf = await self.jcc_client.consultar_registro(
-                documento=doc_raw,
-                tipo_tarjeta=tipo_norm,
-                tipo="duplicado",
-                client_id=client_id,
-                cambiar_estado=True
-            )
-            if resp_conf and not resp_conf.get("es_error_conexion") and not resp_conf.get("error"):
-                confirmado_myjcc = True
-            else:
-                error_confirmacion = (resp_conf.get("error") if resp_conf else "Sin respuesta al confirmar")
-                logger.warning(
-                    f"[EmisionEngine] Guardado Duplicado OK para {tipo_norm} {doc_raw} (#{res_guardado.get('tarjeta_id')}), "
-                    f"pero MyJCC reportó novedad al confirmar cambiarEstado=true: {error_confirmacion}"
+        if doc_raw:
+            try:
+                resp_conf = await self.jcc_client.consultar_registro(
+                    documento=doc_raw,
+                    tipo_tarjeta=tipo_norm,
+                    tipo=destino_canon,
+                    client_id=client_id,
+                    cambiar_estado=True
                 )
-        except Exception as conf_err:
-            error_confirmacion = str(conf_err)
-            logger.error(
-                f"[EmisionEngine] Guardado Duplicado OK para {tipo_norm} {doc_raw} (#{res_guardado.get('tarjeta_id')}), "
-                f"pero falló la confirmación cambiarEstado=true en MyJCC: {conf_err}"
-            )
+                if resp_conf and not resp_conf.get("es_error_conexion") and not resp_conf.get("error"):
+                    confirmado_myjcc = True
+                else:
+                    error_confirmacion = (resp_conf.get("error") if resp_conf else "Sin respuesta al confirmar")
+                    logger.warning(
+                        f"[EmisionEngine] Guardado {destino_canon} OK para {tipo_norm} {doc_raw} (#{res_guardado.get('tarjeta_id')}), "
+                        f"pero MyJCC reportó novedad al confirmar cambiarEstado=true: {error_confirmacion}"
+                    )
+            except Exception as conf_err:
+                error_confirmacion = str(conf_err)
+                logger.error(
+                    f"[EmisionEngine] Guardado {destino_canon} OK para {tipo_norm} {doc_raw} (#{res_guardado.get('tarjeta_id')}), "
+                    f"pero falló la confirmación cambiarEstado=true en MyJCC: {conf_err}"
+                )
 
         res_guardado["confirmado_myjcc"] = confirmado_myjcc
         res_guardado["error_confirmacion"] = error_confirmacion
@@ -169,7 +186,9 @@ class EmisionEngineService:
         # 1. Control estricto de duplicados en BD (con soporte HU Primera vez -> Duplicado)
         existe = await self.repository.exists_accountant(doc_limpio, cid)
         if existe:
-            if str(tipo_tramite or "").strip().lower() == "duplicado":
+            tipo_tramite_canon = self.repository._normalizar_tipo_asociado_canon(tipo_tramite)
+            if tipo_tramite_canon == "duplicado":
+                expd_precargado = (item_precargado.get("no_expd") or item_precargado.get("NO_EXPD")) if item_precargado else None
                 res_dup = await self.procesar_duplicado_existente(
                     documento_o_nit=doc_limpio,
                     tipo_tarjeta="contadores",
@@ -177,7 +196,9 @@ class EmisionEngineService:
                     client_id=cid,
                     usuario="Sistema Programado",
                     ip="127.0.0.1",
-                    origen="AUTOMATICO"
+                    origen="AUTOMATICO",
+                    tipo_destino="duplicado",
+                    no_expd=expd_precargado
                 )
                 if res_dup.get("actualizado"):
                     return {
@@ -392,7 +413,8 @@ class EmisionEngineService:
         expd_precargado = (item_precargado.get("no_expd") or item_precargado.get("NO_EXPD")) if item_precargado else None
         existe = await self.repository.exists_society(raw_nit, cid, no_expd=expd_precargado)
         if existe:
-            if str(tipo_tramite or "").strip().lower() == "duplicado":
+            tipo_tramite_canon = self.repository._normalizar_tipo_asociado_canon(tipo_tramite)
+            if tipo_tramite_canon in ("duplicado", "modificacion"):
                 res_dup = await self.procesar_duplicado_existente(
                     documento_o_nit=raw_nit,
                     tipo_tarjeta="sociedades",
@@ -400,7 +422,9 @@ class EmisionEngineService:
                     client_id=cid,
                     usuario="Sistema Programado",
                     ip="127.0.0.1",
-                    origen="AUTOMATICO"
+                    origen="AUTOMATICO",
+                    tipo_destino=tipo_tramite_canon,
+                    no_expd=expd_precargado
                 )
                 if res_dup.get("actualizado"):
                     return {
@@ -409,7 +433,7 @@ class EmisionEngineService:
                         "nit": raw_nit,
                         "actualizado_duplicado": True,
                         "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
-                        "mensaje": "Registro existente actualizado de Primera vez a Duplicado exitosamente."
+                        "mensaje": f"Registro existente actualizado a {tipo_tramite_canon} exitosamente."
                     }
                 if res_dup.get("es_error_conexion"):
                     return {
