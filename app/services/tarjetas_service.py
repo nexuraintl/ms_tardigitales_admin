@@ -1352,9 +1352,9 @@ class TarjetasService:
         client_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """
-        HU-JCC-010: Regeneración de credencial digital en estado 'Emitida'.
-        Rota hash_sha256 y token_verificacion, registra en historial de estados
-        y envía nuevamente el correo 'Tu tarjeta digital está lista para ser activada - UAE JCC'.
+        Reenvío del correo de activación para una credencial digital en estado 'Emitida'.
+        NO reemite la tarjeta, NO rota hash_sha256 ni token_verificacion, NO cambia version_firma
+        ni fecha_emision; únicamente despacha el correo de activación con el QR vigente.
         """
         from app.services.notificacion_activacion_service import despachar_correo_activacion
 
@@ -1372,61 +1372,51 @@ class TarjetasService:
         if estado_actual.lower() != "emitida":
             raise PipelineException(
                 etapa="ESTADO_NO_PERMITIDO",
-                mensaje="Solo se permite regenerar credenciales que se encuentren en estado Emitida.",
+                mensaje="Solo se permite reenviar el correo de activación para credenciales en estado Emitida.",
                 cliente_id=client_id,
                 status_code=status.HTTP_400_BAD_REQUEST
             )
 
-        res_regen = await self.repository.regenerar_tarjeta(
-            tarjeta_id=tarjeta_id,
-            tipo_tarjeta=tipo_norm,
-            usuario=usuario,
-            client_id=client_id
-        )
-        if not res_regen or not res_regen.get("tarjeta"):
+        hash_actual = str(tarjeta.get("hash_sha256") or "").strip()
+        if not hash_actual:
             raise PipelineException(
-                etapa="REGENERACION_FALLIDA",
-                mensaje="No fue posible regenerar la credencial seleccionada.",
+                etapa="HASH_NO_DISPONIBLE",
+                mensaje="El registro seleccionado no cuenta con un código de activación vigente.",
                 cliente_id=client_id,
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+                status_code=status.HTTP_400_BAD_REQUEST
             )
 
-        t_upd = res_regen["tarjeta"]
-        correo_tit = str(t_upd.get("correo") or tarjeta.get("correo") or "").strip()
+        correo_tit = str(tarjeta.get("correo") or "").strip()
         if tipo_norm == "sociedades":
-            nombre_tit = str(t_upd.get("razon_social") or "Sociedad de Contadores").strip()
+            nombre_tit = str(tarjeta.get("razon_social") or "Sociedad de Contadores").strip()
         else:
             nombre_tit = (
-                f"{t_upd.get('nombres') or ''} {t_upd.get('primer_apellido') or ''}".strip()
-                or str(t_upd.get("nombre_completo") or "").strip()
+                f"{tarjeta.get('nombres') or ''} {tarjeta.get('primer_apellido') or ''}".strip()
+                or str(tarjeta.get("nombre_completo") or "").strip()
                 or "Contador Público"
             )
 
         mail_result = await despachar_correo_activacion(
             correo=correo_tit,
             nombre=nombre_tit,
-            hash_sha256=res_regen["hash_sha256"],
-            tipo_asociado=t_upd.get("tipo_asociado") or tarjeta.get("tipo_asociado"),
+            hash_sha256=hash_actual,
+            tipo_asociado=tarjeta.get("tipo_asociado"),
         )
 
         mail_status = str((mail_result or {}).get("status") or "").lower()
         if mail_status == "omitted":
             mensaje_resp = (
-                "Credencial regenerada correctamente. No se envió el correo de activación "
-                "porque el registro no tiene un correo electrónico válido."
+                "No se reenvió el correo de activación porque el registro no tiene un correo electrónico válido."
             )
         elif mail_status == "error":
-            mensaje_resp = (
-                "Credencial regenerada correctamente, pero ocurrió un inconveniente al enviar "
-                "el correo de activación."
-            )
+            mensaje_resp = "Ocurrió un inconveniente al reenviar el correo de activación."
         else:
-            mensaje_resp = "Credencial regenerada correctamente y correo de activación enviado."
+            mensaje_resp = "Correo de activación reenviado correctamente."
 
         return {
             "status": "success",
             "message": mensaje_resp,
-            "data": t_upd,
+            "data": tarjeta,
             "notificacion": mail_result
         }
 
