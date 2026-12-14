@@ -169,16 +169,13 @@ class PdfGeneratorService:
 
     @classmethod
     def _prepare_signature(cls, raw_bytes: bytes) -> str:
-        """Compone la firma con transparencia sobre el color de fondo exacto #E8E8E8."""
-        im = PILImage.open(io.BytesIO(raw_bytes))
-        bg = PILImage.new("RGB", im.size, (232, 232, 232))
-        if "A" in im.mode:
-            bg.paste(im, mask=im.split()[3])
-        else:
-            bg.paste(im)
+        """Compone la firma con transparencia (RGBA, P+tRNS, LA, RGB+tRNS) sobre el color de fondo exacto #E8E8E8."""
+        im = PILImage.open(io.BytesIO(raw_bytes)).convert("RGBA")
+        bg = PILImage.new("RGBA", im.size, (232, 232, 232, 255))
+        composed = PILImage.alpha_composite(bg, im).convert("RGB")
 
         buf = io.BytesIO()
-        bg.save(buf, format="PNG")
+        composed.save(buf, format="PNG")
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/png;base64,{b64}"
 
