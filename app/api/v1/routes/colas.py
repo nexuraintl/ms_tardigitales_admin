@@ -592,29 +592,23 @@ async def sincronizar_estados_cron(
 # -----------------------------------------------------------------------------
 @cron_router.post("/actualizar-datos-cron")
 async def actualizar_datos_cron(
-    tarea: str = Query("actualizar_datos", description="Tarea opcional (por defecto 'actualizar_datos'; también acepta alias globales)"),
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
     tipo_tarjeta: Optional[str] = Query(None, description="Opcional: filtrar por 'contadores' o 'sociedades'"),
     limit: Optional[int] = Query(None, ge=1, le=50000, description="Opcional: límite máximo de registros por tipo"),
-    chunk_size: int = Query(100, ge=1, le=500, description="Opcional: bloque para sincronizar_estados"),
-    batch_size: Optional[int] = Query(None, ge=1, le=200, description="Opcional: tanda para procesar_cola"),
     x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
 ):
     """
     Endpoint invocado periódicamente por Cron / Cloud Scheduler para ejecutar la tarea programada
     de actualización de datos personales vía POST /consultasall/ para contadores y sociedades.
-    También acepta ?tarea=... como respaldo mientras se publican los nuevos endpoints en API Gateway.
     """
     cid = client_id or DEFAULT_CLIENT_ID
     await _validar_scheduler_secret(x_scheduler_secret, cid)
     try:
         return await _despachar_tarea_cron(
-            tarea=tarea,
+            tarea="actualizar_datos",
             cid=cid,
-            chunk_size=chunk_size,
             tipo_tarjeta=tipo_tarjeta,
             limit=limit,
-            batch_size=batch_size,
         )
     except HTTPException:
         raise
