@@ -2058,12 +2058,15 @@ class TarjetasRepository:
                     try:
                         import asyncio
                         from app.services.notificacion_activacion_service import despachar_correo_activacion
-                        asyncio.create_task(despachar_correo_activacion(
-                            correo=correo_tit,
-                            nombre=nombre_tit,
-                            hash_sha256=hash_calc,
-                            tipo_asociado=data.get("tipo_asociado")
-                        ))
+                        await asyncio.wait_for(
+                            despachar_correo_activacion(
+                                correo=correo_tit,
+                                nombre=nombre_tit,
+                                hash_sha256=hash_calc,
+                                tipo_asociado=data.get("tipo_asociado")
+                            ),
+                            timeout=15.0
+                        )
                     except Exception as e_mail:
                         print(f"[TarjetasRepository] Warning: No se pudo despachar correo de activación para contador {new_id}: {e_mail}")
 
@@ -2162,12 +2165,15 @@ class TarjetasRepository:
                     try:
                         import asyncio
                         from app.services.notificacion_activacion_service import despachar_correo_activacion
-                        asyncio.create_task(despachar_correo_activacion(
-                            correo=correo_tit,
-                            nombre=nombre_tit,
-                            hash_sha256=hash_calc,
-                            tipo_asociado=data.get("tipo_asociado")
-                        ))
+                        await asyncio.wait_for(
+                            despachar_correo_activacion(
+                                correo=correo_tit,
+                                nombre=nombre_tit,
+                                hash_sha256=hash_calc,
+                                tipo_asociado=data.get("tipo_asociado")
+                            ),
+                            timeout=15.0
+                        )
                     except Exception as e_mail:
                         print(f"[TarjetasRepository] Warning: No se pudo despachar correo de activación para sociedad {new_id}: {e_mail}")
 

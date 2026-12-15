@@ -298,15 +298,12 @@ class TarjetasService:
                 try:
                     doc = str(tarjeta.get("no_documento") or tarjeta.get("nit") or "")
                     if doc:
-                        import asyncio
-                        asyncio.create_task(
-                            self.repository.registrar_lectura(
-                                documento_consultado=doc,
-                                documento_consultor=None,
-                                origen="Navegador web",
-                                ip=ip,
-                                client_id=client_id
-                            )
+                        await self.repository.registrar_lectura(
+                            documento_consultado=doc,
+                            documento_consultor=None,
+                            origen="Navegador web",
+                            ip=ip,
+                            client_id=client_id
                         )
                 except Exception as e_log:
                     print(f"[TarjetasService] Advertencia auto-registro lectura web: {e_log}")
