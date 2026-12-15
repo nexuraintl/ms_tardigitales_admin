@@ -2,8 +2,8 @@ import base64
 from typing import Optional
 from fastapi import HTTPException, UploadFile
 
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".svg"}
-ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/svg+xml"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".svg", ".webp"}
+ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/svg+xml", "image/webp"}
 PNG_MAGIC_BYTES = b"\x89PNG\r\n\x1a\n"
 MAX_LOGO_SIZE_BYTES = 2 * 1024 * 1024  # 2 MB
 
