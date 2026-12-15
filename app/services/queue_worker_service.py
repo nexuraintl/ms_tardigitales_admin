@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Optional, Dict, Any
 from app.config.queue_config import queue_config
@@ -42,12 +43,192 @@ class QueueWorkerService:
             cb_estado = f"DEGRADADO ({self._consecutive_network_errors} fallos)"
 
         return {
-            "activo": self.running and queue_config.WORKER_ENABLED,
-            "estado": self.estado if queue_config.WORKER_ENABLED else "PAUSADO_CONFIGURACION",
+            "activo": bool(queue_config.WORKER_ENABLED),
+            "modo": "CRON_EXTERNO",
+            "estado": self.estado if self.estado != "INACTIVO" else ("CRON_ACTIVO" if queue_config.WORKER_ENABLED else "PAUSADO_CONFIGURACION"),
             "circuit_breaker_estado": cb_estado,
             "fallos_consecutivos": self._consecutive_network_errors,
             "ultimo_sondeo": self.ultimo_sondeo.strftime("%Y-%m-%d %H:%M:%S") if self.ultimo_sondeo else None,
             "ultimo_proceso": self.ultimo_proceso.strftime("%Y-%m-%d %H:%M:%S") if self.ultimo_proceso else None
+        }
+
+    async def procesar_una_tanda(
+        self,
+        client_id: Optional[int] = None,
+        batch_size: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Ejecuta un único ciclo acotado de consumo de cola (ideal para Cron / Cloud Scheduler):
+        1. Recarga configuración desde BD.
+        2. Rescata ítems atascados (>5 min).
+        3. Reclama y procesa hasta `batch_size` ítems PENDIENTE.
+        4. Cierra lotes completados y retorna resumen estructurado.
+        """
+        cid = int(client_id or DEFAULT_CLIENT_ID)
+        t0 = time.perf_counter()
+
+        try:
+            config_db = await self.repository.get_queue_config(cid)
+            if config_db:
+                queue_config.load_from_db(config_db)
+        except Exception as cfg_err:
+            logger.warning(f"[QueueWorker] No se pudo recargar configuración desde BD: {cfg_err}")
+
+        if not queue_config.WORKER_ENABLED:
+            self.estado = "PAUSADO"
+            return {
+                "estado": "PAUSADO",
+                "mensaje": "El procesamiento de colas está deshabilitado en tn_tarjetavirtual_config_colas.",
+                "procesados": 0,
+                "exitosos": 0,
+                "fallidos": 0,
+                "lotes_afectados": [],
+                "circuit_breaker_abierto": False,
+                "duracion_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        self.ultimo_sondeo = datetime.now()
+        limite = int(batch_size or queue_config.BATCH_SIZE or 10)
+
+        # 1. Rescatar ítems huérfanos / atascados
+        try:
+            await asyncio.wait_for(
+                self.repository.recover_stuck_queue_items(timeout_minutes=5, client_id=cid),
+                timeout=15.0,
+            )
+        except Exception as rec_err:
+            logger.warning(f"[QueueWorker] Advertencia al rescatar ítems atascados: {rec_err}")
+
+        # 2. Consultar tanda pendiente
+        items = await asyncio.wait_for(
+            self.repository.get_pending_queue_items(limit=limite, client_id=cid),
+            timeout=20.0,
+        )
+
+        if not items:
+            try:
+                await asyncio.wait_for(
+                    self.repository.finalize_uncompleted_lotes_if_ready(client_id=cid),
+                    timeout=15.0,
+                )
+            except Exception as fin_err:
+                logger.warning(f"[QueueWorker] Advertencia al finalizar lotes pendientes: {fin_err}")
+
+            self.estado = "CRON_ACTIVO"
+            return {
+                "estado": "SIN_PENDIENTES",
+                "mensaje": "No hay ítems pendientes en cola.",
+                "procesados": 0,
+                "exitosos": 0,
+                "fallidos": 0,
+                "lotes_afectados": [],
+                "circuit_breaker_abierto": False,
+                "duracion_ms": int((time.perf_counter() - t0) * 1000),
+            }
+
+        self.estado = "PROCESANDO"
+        self._consecutive_network_errors = 0
+        self._circuit_breaker_open = False
+
+        procesados = 0
+        exitosos = 0
+        fallidos = 0
+        lotes_afectados: Dict[int, int] = {}
+
+        for item in items:
+            item_id = item["id"]
+            lote_id = item["lote_id"]
+            item_cid = item.get("client_id") or cid
+            doc = item["documento_o_nit"]
+            tipo_tarjeta = item.get("tipo_tarjeta", "contadores")
+            tipo_tramite = item.get("tipo_tramite", "primeraVez")
+            lotes_afectados[lote_id] = item_cid
+
+            try:
+                await self.repository.claim_queue_item(item_id=item_id, lote_id=lote_id, client_id=item_cid)
+                res = await asyncio.wait_for(
+                    self._procesar_item(tipo_tramite, tipo_tarjeta, doc, item_cid),
+                    timeout=60.0,
+                )
+                resultado_key = res.get("resultado", "error")
+                if resultado_key == "error_conexion":
+                    self._consecutive_network_errors += 1
+                    fallidos += 1
+                elif resultado_key in ("exitoso", "creado", "actualizado", "duplicado", "omitido"):
+                    self._consecutive_network_errors = 0
+                    exitosos += 1
+                else:
+                    self._consecutive_network_errors = 0
+                    fallidos += 1
+
+                await self.repository.update_queue_item_result(
+                    item_id=item_id,
+                    lote_id=lote_id,
+                    resultado=resultado_key,
+                    tarjeta_id=res.get("id"),
+                    mensaje_detalle=res.get("mensaje"),
+                    client_id=item_cid,
+                )
+                procesados += 1
+                self.ultimo_proceso = datetime.now()
+
+            except asyncio.TimeoutError:
+                fallidos += 1
+                procesados += 1
+                self._consecutive_network_errors += 1
+                logger.error(f"[QueueWorker] Timeout (60s) procesando item #{item_id} (doc: {doc}).")
+                try:
+                    await self.repository.update_queue_item_result(
+                        item_id=item_id,
+                        lote_id=lote_id,
+                        resultado="fallido",
+                        mensaje_detalle="Tiempo de espera agotado al conectar con el servicio de emisión.",
+                        client_id=item_cid,
+                    )
+                except Exception as up_err:
+                    logger.error(f"[QueueWorker] Error marcando timeout en item #{item_id}: {up_err}")
+
+            except Exception as item_err:
+                fallidos += 1
+                procesados += 1
+                logger.error(f"[QueueWorker] Error procesando item #{item_id} (doc: {doc}): {item_err}", exc_info=True)
+                try:
+                    await self.repository.update_queue_item_result(
+                        item_id=item_id,
+                        lote_id=lote_id,
+                        resultado="fallido",
+                        mensaje_detalle=f"Fallo de procesamiento interno: {str(item_err)[:250]}",
+                        client_id=item_cid,
+                    )
+                except Exception as up_err:
+                    logger.error(f"[QueueWorker] Error marcando fallo en item #{item_id}: {up_err}")
+
+            if self._consecutive_network_errors >= queue_config.CIRCUIT_BREAKER_FAIL_THRESHOLD:
+                logger.warning(
+                    f"[QueueWorker] Circuit Breaker activado tras {self._consecutive_network_errors} fallos de red. "
+                    f"Deteniendo tanda actual; el próximo disparo del Cron reintentará."
+                )
+                self._circuit_breaker_open = True
+                break
+
+            if queue_config.ITEM_DELAY_SECONDS > 0:
+                await asyncio.sleep(queue_config.ITEM_DELAY_SECONDS)
+
+        for lid, lcid in lotes_afectados.items():
+            try:
+                await self.repository.finalize_lote_if_completed(lote_id=lid, client_id=lcid)
+            except Exception as fin_err:
+                logger.warning(f"[QueueWorker] Error finalizando lote #{lid}: {fin_err}")
+
+        self.estado = "CIRCUITO_ABIERTO_COOLDOWN" if self._circuit_breaker_open else "CRON_ACTIVO"
+        return {
+            "estado": "CIRCUITO_ABIERTO" if self._circuit_breaker_open else "COMPLETADO",
+            "procesados": procesados,
+            "exitosos": exitosos,
+            "fallidos": fallidos,
+            "lotes_afectados": list(lotes_afectados.keys()),
+            "circuit_breaker_abierto": self._circuit_breaker_open,
+            "duracion_ms": int((time.perf_counter() - t0) * 1000),
         }
 
     async def _procesar_item(
