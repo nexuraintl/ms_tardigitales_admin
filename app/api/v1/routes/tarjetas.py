@@ -774,38 +774,20 @@ async def emision_masiva(
 
     from app.config.queue_config import queue_config
 
-    # 2. Despacho: si el QueueWorker continuo está activo, el lote queda encolado para el Worker
+    # 2. Despacho: los lotes masivos quedan encolados en BD para el Cron externo (procesar_cola).
+    # Solo se ejecuta síncrono inmediato para lotes pequeños cuando el usuario lo solicita explícitamente
+    # y el procesamiento de colas está deshabilitado.
     reg_label = f"{len(docs)} registro" if len(docs) == 1 else f"{len(docs)} registros"
-    if queue_config.WORKER_ENABLED:
-        from app.services.queue_worker_service import queue_worker
-        queue_worker.despertar()
+    if queue_config.WORKER_ENABLED or payload.asincrono or len(docs) > 10:
         return {
             "status": "accepted",
             "asincrono": True,
             "lote_id": lote_id,
             "total": len(docs),
-            "mensaje": f"Archivo con {reg_label} recibido correctamente. La información será procesada en segundo plano.",
+            "mensaje": f"Archivo con {reg_label} recibido correctamente. La información será procesada por la cola programada.",
             "configuracion": queue_config.to_dict()
         }
-    elif payload.asincrono or len(docs) > 10:
-        if background_tasks:
-            background_tasks.add_task(
-                engine.procesar_lote_emision,
-                identificaciones=docs,
-                tipo_tarjeta=payload.tipo_tarjeta,
-                tipo_tramite=payload.tipo_tramite or "primeraVez",
-                client_id=cid,
-                lote_id=lote_id
-            )
-        return {
-            "status": "accepted",
-            "asincrono": True,
-            "lote_id": lote_id,
-            "total": len(docs),
-            "mensaje": f"Archivo con {reg_label} recibido correctamente. La información será procesada en segundo plano."
-        }
     else:
-        # Procesamiento síncrono inmediato (solo para pruebas pequeñas cuando el worker está apagado)
         resumen = await engine.procesar_lote_emision(
             identificaciones=docs,
             tipo_tarjeta=payload.tipo_tarjeta,

@@ -22,6 +22,10 @@ cron_router = APIRouter(
     prefix="/colas",
     tags=["Admin - Colas y Procesos"],
 )
+global_cron_router = APIRouter(
+    prefix="/cron",
+    tags=["Admin - Cron y Tareas Programadas"],
+)
 repo = TarjetasRepository()
 
 # -----------------------------------------------------------------------------
@@ -183,11 +187,6 @@ async def update_configuracion(
     nueva_config = await repo.save_queue_config(cid, config_data)
     queue_config.load_from_db(nueva_config)
 
-    # Si se habilitó el worker y el hilo en memoria no estaba corriendo, auto-reactivar en caliente
-    if queue_config.WORKER_ENABLED and not queue_worker.running:
-        from app.core.task_tracker import create_tracked_task
-        create_tracked_task(queue_worker.iniciar_worker(), name="queue_worker")
-
     return {
         "status": "success",
         "message": "Configuración de colas actualizada exitosamente en base de datos.",
@@ -199,31 +198,27 @@ async def reiniciar_worker_en_caliente(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
 ):
     """
-    Reinicia y reactiva en caliente el Worker de procesamiento y el Circuit Breaker
-    sin requerir acceso SSH ni reiniciar el contenedor Docker en el servidor.
+    Recarga la configuración desde BD, reinicia el Circuit Breaker y ejecuta una tanda
+    inmediata de la cola (el procesamiento periódico opera mediante Cron externo).
     """
-    import asyncio
-    from app.core.task_tracker import create_tracked_task
     cid = client_id or DEFAULT_CLIENT_ID
 
-    # 1. Cargar configuración fresca de base de datos
     config_db = await repo.get_queue_config(cid)
     if config_db:
         queue_config.load_from_db(config_db)
 
-    # 2. Resetear variables y estado interno del worker
-    queue_worker.detener_worker()
     queue_worker._circuit_breaker_open = False
     queue_worker._consecutive_network_errors = 0
-    await asyncio.sleep(0.5)
 
-    # 3. Lanzar nuevo hilo de ejecución persistente
-    create_tracked_task(queue_worker.iniciar_worker(), name="queue_worker")
+    resumen_tanda = await queue_worker.procesar_una_tanda(client_id=cid)
 
     return {
         "status": "success",
-        "message": "Worker de procesamiento reiniciado y activado exitosamente en caliente.",
-        "data": queue_worker.get_status()
+        "message": "Configuración recargada, Circuit Breaker reiniciado y tanda de cola ejecutada.",
+        "data": {
+            "worker": queue_worker.get_status(),
+            "tanda": resumen_tanda,
+        }
     }
 
 import logging
@@ -343,7 +338,231 @@ async def sincronizar_estados_manual(
 
 
 # -----------------------------------------------------------------------------
-# 8. Endpoint Cron (Cloud Scheduler) de Sincronización de Estados (HU-JCC-015)
+# Utilidades compartidas para endpoints Cron (Cloud Scheduler)
+# -----------------------------------------------------------------------------
+CRON_TAREAS_SOPORTADAS = (
+    "emision_recurrente",
+    "procesar_cola",
+    "notificaciones_programadas",
+    "sincronizar_estados",
+    "actualizar_datos",
+)
+
+
+async def _validar_scheduler_secret(
+    x_scheduler_secret: Optional[str],
+    cid: int,
+) -> None:
+    from app.core.db_config import get_config_secret
+    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
+    if expected_secret and x_scheduler_secret != expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Header X-Scheduler-Secret inválido o ausente.",
+        )
+
+
+async def _despachar_tarea_cron(
+    tarea: str,
+    cid: int,
+    chunk_size: int = 100,
+    tipo_tarjeta: Optional[str] = None,
+    limit: Optional[int] = None,
+    batch_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    key = (tarea or "").strip().lower()
+
+    if key == "emision_recurrente":
+        resumen = await scheduler_service.ejecutar_emision_recurrente(client_id=cid, origen="CRON")
+        return {
+            "status": "success",
+            "tarea": key,
+            "message": (
+                f"Cron de emisión recurrente completado: {resumen.get('creados', 0)} creadas, "
+                f"{resumen.get('actualizados_duplicado', 0)} actualizadas, {resumen.get('errores', 0)} errores."
+            ),
+            "data": resumen,
+        }
+
+    if key == "procesar_cola":
+        resumen = await queue_worker.procesar_una_tanda(client_id=cid, batch_size=batch_size)
+        return {
+            "status": "success",
+            "tarea": key,
+            "message": (
+                f"Cron de cola completado ({resumen.get('estado')}): {resumen.get('procesados', 0)} procesados, "
+                f"{resumen.get('exitosos', 0)} exitosos, {resumen.get('fallidos', 0)} fallidos."
+            ),
+            "data": resumen,
+        }
+
+    if key == "notificaciones_programadas":
+        from app.services.notificaciones_service import NotificacionesService
+        notif_service = NotificacionesService()
+        resumen = await notif_service.procesar_notificaciones_programadas(cid)
+        return {
+            "status": "success",
+            "tarea": key,
+            "message": "Cron de notificaciones programadas ejecutado.",
+            "data": resumen,
+        }
+
+    if key == "sincronizar_estados":
+        resumen = await scheduler_service.ejecutar_sincronizacion_estados(
+            client_id=cid,
+            origen="CRON",
+            chunk_size=chunk_size,
+        )
+        return {
+            "status": "success",
+            "tarea": key,
+            "message": (
+                f"Cron de sincronización de estados completado: {resumen.get('total_consultados', 0)} consultadas, "
+                f"{resumen.get('canceladas', 0)} cancelada(s)."
+            ),
+            "data": resumen,
+        }
+
+    if key == "actualizar_datos":
+        resumen = await scheduler_service.ejecutar_actualizacion_datos_masiva(
+            client_id=cid,
+            origen="CRON",
+            tipo_tarjeta_filtro=tipo_tarjeta,
+            limit=limit,
+        )
+        return {
+            "status": "success",
+            "tarea": key,
+            "message": (
+                f"Cron de actualización de datos completado: {resumen.get('total_consultados', 0)} consultadas, "
+                f"{resumen.get('actualizados', 0)} actualizadas ({resumen.get('actualizados_con_aviso_publico', 0)} con aviso público), "
+                f"{resumen.get('errores', 0)} errores."
+            ),
+            "data": resumen,
+        }
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"Tarea cron no reconocida: '{tarea}'. Tareas válidas: {', '.join(CRON_TAREAS_SOPORTADAS)}.",
+    )
+
+
+# -----------------------------------------------------------------------------
+# 8. Alias Global de Cron (Cloud Scheduler) para tareas actuales y futuras
+#    Ruta canónica: POST /tardigitales/admin/cron/ejecutar?tarea=<nombre>
+# -----------------------------------------------------------------------------
+@global_cron_router.post("/ejecutar")
+async def ejecutar_cron_global(
+    tarea: str = Query(..., description=f"Tarea a ejecutar: {', '.join(CRON_TAREAS_SOPORTADAS)}"),
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    chunk_size: int = Query(100, ge=1, le=500, description="Bloque para sincronizar_estados"),
+    tipo_tarjeta: Optional[str] = Query(None, description="Filtro opcional para actualizar_datos ('contadores' o 'sociedades')"),
+    limit: Optional[int] = Query(None, ge=1, le=50000, description="Límite opcional para actualizar_datos"),
+    batch_size: Optional[int] = Query(None, ge=1, le=200, description="Tamaño de tanda opcional para procesar_cola"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint alias global para Cloud Scheduler / Cron externo.
+    Permite despachar cualquier tarea programada actual o futura mediante ?tarea=<nombre>
+    sin requerir nuevas rutas en el API Gateway.
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
+    try:
+        return await _despachar_tarea_cron(
+            tarea=tarea,
+            cid=cid,
+            chunk_size=chunk_size,
+            tipo_tarjeta=tipo_tarjeta,
+            limit=limit,
+            batch_size=batch_size,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron global (tarea={tarea}): {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron global (tarea='{tarea}'): {str(exc)}",
+        )
+
+
+# -----------------------------------------------------------------------------
+# 9. Endpoint Cron (Cloud Scheduler) de Emisión Recurrente (HU-JCC-005)
+# -----------------------------------------------------------------------------
+@cron_router.post("/emision-recurrente-cron")
+async def emision_recurrente_cron(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Cron / Cloud Scheduler para ejecutar la emisión
+    recurrente automática de contadores y sociedades (HU-JCC-005).
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
+    try:
+        return await _despachar_tarea_cron("emision_recurrente", cid)
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron de emisión recurrente: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron de emisión recurrente: {str(exc)}",
+        )
+
+
+# -----------------------------------------------------------------------------
+# 10. Endpoint Cron (Cloud Scheduler) de Procesamiento de Cola / Lotes
+# -----------------------------------------------------------------------------
+@cron_router.post("/procesar-cola-cron")
+async def procesar_cola_cron(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    batch_size: Optional[int] = Query(None, ge=1, le=200, description="Cantidad máxima de ítems a procesar en esta tanda"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Cron / Cloud Scheduler para consumir una tanda
+    acotada de ítems PENDIENTE de la cola (fotos Base64 y emisión masiva CSV), rescatar
+    ítems atascados y cerrar lotes finalizados.
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
+    try:
+        return await _despachar_tarea_cron("procesar_cola", cid, batch_size=batch_size)
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron de procesamiento de cola: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron de procesamiento de cola: {str(exc)}",
+        )
+
+
+# -----------------------------------------------------------------------------
+# 11. Endpoint Cron (Cloud Scheduler) de Notificaciones Programadas (HU-JCC-020)
+# -----------------------------------------------------------------------------
+@cron_router.post("/notificaciones-programadas-cron")
+async def notificaciones_programadas_cron(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    x_scheduler_secret: Optional[str] = Header(None, alias="X-Scheduler-Secret"),
+):
+    """
+    Endpoint invocado periódicamente por Cron / Cloud Scheduler (sin JWT, vía X-Scheduler-Secret)
+    para despachar notificaciones programadas y recurrentes vencidas (HU-JCC-020).
+    """
+    cid = client_id or DEFAULT_CLIENT_ID
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
+    try:
+        return await _despachar_tarea_cron("notificaciones_programadas", cid)
+    except Exception as exc:
+        logger.error(f"[Colas] Error en cron de notificaciones programadas: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Fallo en cron de notificaciones programadas: {str(exc)}",
+        )
+
+
+# -----------------------------------------------------------------------------
+# 12. Endpoint Cron (Cloud Scheduler) de Sincronización de Estados (HU-JCC-015)
 # -----------------------------------------------------------------------------
 @cron_router.post("/sincronizar-estados-cron")
 async def sincronizar_estados_cron(
@@ -356,38 +575,20 @@ async def sincronizar_estados_cron(
     en una sola ejecución (internamente por bloques) el estado real de todas las tarjetas
     Activas y Emitidas contra POST /consultas/ de la API JCC.
     """
-    from app.core.db_config import get_config_secret
     cid = client_id or DEFAULT_CLIENT_ID
-    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
-    if expected_secret and x_scheduler_secret != expected_secret:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Header X-Scheduler-Secret inválido o ausente.",
-        )
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
     try:
-        resumen = await scheduler_service.ejecutar_sincronizacion_estados(
-            client_id=cid,
-            origen="CRON",
-            chunk_size=chunk_size
-        )
-        return {
-            "status": "success",
-            "message": (
-                f"Cron de sincronización de estados completado: {resumen.get('total_consultados', 0)} consultadas, "
-                f"{resumen.get('canceladas', 0)} cancelada(s)."
-            ),
-            "data": resumen
-        }
+        return await _despachar_tarea_cron("sincronizar_estados", cid, chunk_size=chunk_size)
     except Exception as exc:
         logger.error(f"[Colas] Error en cron de sincronización de estados: {exc}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Fallo en cron de sincronización de estados: {str(exc)}"
+            detail=f"Fallo en cron de sincronización de estados: {str(exc)}",
         )
 
 
 # -----------------------------------------------------------------------------
-# 9. Endpoint Cron (Cloud Scheduler) de Actualización Masiva de Datos Personales
+# 13. Endpoint Cron (Cloud Scheduler) de Actualización Masiva de Datos Personales
 # -----------------------------------------------------------------------------
 @cron_router.post("/actualizar-datos-cron")
 async def actualizar_datos_cron(
@@ -400,33 +601,20 @@ async def actualizar_datos_cron(
     Endpoint invocado periódicamente por Cron / Cloud Scheduler para ejecutar la tarea programada
     de actualización de datos personales vía POST /consultasall/ para contadores y sociedades.
     """
-    from app.core.db_config import get_config_secret
     cid = client_id or DEFAULT_CLIENT_ID
-    expected_secret = (await get_config_secret("SCHEDULER_SECRET", cid) or "").strip()
-    if expected_secret and x_scheduler_secret != expected_secret:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Header X-Scheduler-Secret inválido o ausente.",
-        )
+    await _validar_scheduler_secret(x_scheduler_secret, cid)
     try:
-        resumen = await scheduler_service.ejecutar_actualizacion_datos_masiva(
-            client_id=cid,
-            origen="CRON",
-            tipo_tarjeta_filtro=tipo_tarjeta,
-            limit=limit
+        return await _despachar_tarea_cron(
+            tarea="actualizar_datos",
+            cid=cid,
+            tipo_tarjeta=tipo_tarjeta,
+            limit=limit,
         )
-        return {
-            "status": "success",
-            "message": (
-                f"Cron de actualización de datos completado: {resumen.get('total_consultados', 0)} consultadas, "
-                f"{resumen.get('actualizados', 0)} actualizadas ({resumen.get('actualizados_con_aviso_publico', 0)} con aviso público), "
-                f"{resumen.get('errores', 0)} errores."
-            ),
-            "data": resumen
-        }
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error(f"[Colas] Error en cron de actualización de datos: {exc}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Fallo en cron de actualización de datos: {str(exc)}"
+            detail=f"Fallo en cron de actualización de datos: {str(exc)}",
         )
