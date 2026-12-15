@@ -1,4 +1,7 @@
-# .azure-pipelines.yml
+# .azure-pipelines.yml — ms_tardigitales_admin
+#
+#   dev / qa / master -> sincroniza con el mirror en GitHub (nexuraintl)
+#   main              -> despliegue DIRECTO a PRODUCCIÓN por WIF, sin GitHub
 
 trigger:
   branches:
@@ -21,105 +24,129 @@ variables:
   # Rama actual
   BRANCH_NAME: $(Build.SourceBranchName)
 
-steps:
+jobs:
+  # ============================================================
+  # DEV / QA / PREPRODUCCION: sincronización hacia GitHub
+  # ============================================================
+  - ${{ if ne(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+      - job: SincronizarGitHub
+        displayName: 'Sincronizar con GitHub (dev / qa / master)'
+        steps:
 
-  # 1️⃣ Checkout completo
-  - checkout: self
-    clean: true
-    persistCredentials: true
-    fetchDepth: 0
+          # 1️⃣ Checkout completo
+          - checkout: self
+            clean: true
+            persistCredentials: true
+            fetchDepth: 0
 
-  # 2️⃣ Configuración Git
-  - script: |
-      echo "Configurando Git..."
+          # 2️⃣ Configuración Git
+          - script: |
+              echo "Configurando Git..."
 
-      git config --global user.name "$(GIT_USER)"
-      git config --global user.email "$(GIT_EMAIL)"
+              git config --global user.name "$(GIT_USER)"
+              git config --global user.email "$(GIT_EMAIL)"
 
-      echo "Usuario Git configurado:"
-      git config --global user.name
-      git config --global user.email
-    displayName: "Configurar Git"
+              echo "Usuario Git configurado:"
+              git config --global user.name
+              git config --global user.email
+            displayName: "Configurar Git"
 
-  # 3️⃣ Detectar nombre del repo dinámicamente
-  - script: |
-      echo "Repositorio detectado desde ADO:"
-      echo "$(Build.Repository.Name)"
+          # 3️⃣ Detectar nombre del repo dinámicamente
+          - script: |
+              echo "Repositorio detectado desde ADO:"
+              echo "$(Build.Repository.Name)"
 
-      # Si viene tipo Proyecto/repo -> obtiene solo repo
-      REPO_NAME=$(basename "$(Build.Repository.Name)")
+              # Si viene tipo Proyecto/repo -> obtiene solo repo
+              REPO_NAME=$(basename "$(Build.Repository.Name)")
 
-      echo "Nombre final repo:"
-      echo "$REPO_NAME"
+              echo "Nombre final repo:"
+              echo "$REPO_NAME"
 
-      # Guardar variable para siguientes steps
-      echo "##vso[task.setvariable variable=REPO_NAME]$REPO_NAME"
-    displayName: "Detectar nombre repo"
+              # Guardar variable para siguientes steps
+              echo "##vso[task.setvariable variable=REPO_NAME]$REPO_NAME"
+            displayName: "Detectar nombre repo"
 
-  # 4️⃣ Validar existencia repo GitHub
-  - script: |
-      echo "Validando existencia del repo GitHub..."
+          # 4️⃣ Validar existencia repo GitHub
+          - script: |
+              echo "Validando existencia del repo GitHub..."
 
-      GITHUB_URL="https://$(GITHUB_TOKEN_NEXURAINTL)@github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
+              GITHUB_URL="https://$(GITHUB_TOKEN_NEXURAINTL)@github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
 
-      echo "Repo destino:"
-      echo "https://github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
+              echo "Repo destino:"
+              echo "https://github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
 
-      git ls-remote "$GITHUB_URL" > /dev/null 2>&1
+              git ls-remote "$GITHUB_URL" > /dev/null 2>&1
 
-      if [ $? -ne 0 ]; then
-        echo "======================================="
-        echo "ERROR: El repo NO existe en GitHub"
-        echo "Repo esperado:"
-        echo "$(GITHUB_ORG)/$(REPO_NAME)"
-        echo "======================================="
-        exit 1
-      fi
+              if [ $? -ne 0 ]; then
+                echo "======================================="
+                echo "ERROR: El repo NO existe en GitHub"
+                echo "Repo esperado:"
+                echo "$(GITHUB_ORG)/$(REPO_NAME)"
+                echo "======================================="
+                exit 1
+              fi
 
-      echo "Repo GitHub validado correctamente"
-    env:
-      GITHUB_TOKEN_NEXURAINTL: $(GITHUB_TOKEN_NEXURAINTL)
-    displayName: "Validar repo GitHub"
+              echo "Repo GitHub validado correctamente"
+            env:
+              GITHUB_TOKEN_NEXURAINTL: $(GITHUB_TOKEN_NEXURAINTL)
+            displayName: "Validar repo GitHub"
 
-  # 5️⃣ Sincronizar rama hacia GitHub
-  - script: |
-      echo "Sincronizando repo..."
-      echo "Repo: $(REPO_NAME)"
-      echo "Rama: $(BRANCH_NAME)"
+          # 5️⃣ Sincronizar rama hacia GitHub
+          - script: |
+              echo "Sincronizando repo..."
+              echo "Repo: $(REPO_NAME)"
+              echo "Rama: $(BRANCH_NAME)"
 
-      GITHUB_URL="https://$(GITHUB_TOKEN_NEXURAINTL)@github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
+              GITHUB_URL="https://$(GITHUB_TOKEN_NEXURAINTL)@github.com/$(GITHUB_ORG)/$(REPO_NAME).git"
 
-      echo "Actualizando remotos..."
+              echo "Actualizando remotos..."
 
-      git remote add github "$GITHUB_URL" || true
-      git remote set-url github "$GITHUB_URL"
+              git remote add github "$GITHUB_URL" || true
+              git remote set-url github "$GITHUB_URL"
 
-      echo "Remotos configurados:"
-      git remote -v
+              echo "Remotos configurados:"
+              git remote -v
 
-      echo "Actualizando referencias..."
-      git fetch --all
+              echo "Actualizando referencias..."
+              git fetch --all
 
-      echo "Push hacia GitHub..."
+              echo "Push hacia GitHub..."
 
-      git push github HEAD:$(BRANCH_NAME) --force -v
+              git push github HEAD:$(BRANCH_NAME) --force -v
 
-      PUSH_STATUS=$?
+              PUSH_STATUS=$?
 
-      if [ $PUSH_STATUS -ne 0 ]; then
-        echo "======================================="
-        echo "ERROR: Falló sincronización con GitHub"
-        echo "Repo: $(REPO_NAME)"
-        echo "Rama: $(BRANCH_NAME)"
-        echo "======================================="
-        exit 1
-      fi
+              if [ $PUSH_STATUS -ne 0 ]; then
+                echo "======================================="
+                echo "ERROR: Falló sincronización con GitHub"
+                echo "Repo: $(REPO_NAME)"
+                echo "Rama: $(BRANCH_NAME)"
+                echo "======================================="
+                exit 1
+              fi
 
-      echo "======================================="
-      echo "Sincronización completada"
-      echo "Repo: $(REPO_NAME)"
-      echo "Rama: $(BRANCH_NAME)"
-      echo "======================================="
-    env:
-      GITHUB_TOKEN_NEXURAINTL: $(GITHUB_TOKEN_NEXURAINTL)
-    displayName: "Sincronizar con GitHub"
+              echo "======================================="
+              echo "Sincronización completada"
+              echo "Repo: $(REPO_NAME)"
+              echo "Rama: $(BRANCH_NAME)"
+              echo "======================================="
+            env:
+              GITHUB_TOKEN_NEXURAINTL: $(GITHUB_TOKEN_NEXURAINTL)
+            displayName: "Sincronizar con GitHub"
+
+  # ============================================================
+  # PRODUCCION: despliegue directo por WIF
+  # ============================================================
+  - ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+      - job: DeployProd
+        displayName: 'Desplegar a PRODUCCION (WIF, sin GitHub)'
+        steps:
+          - template: ci/deploy-cloudrun-wif.yml
+            parameters:
+              serviceConnection: gcp-high-availability-nexura
+              projectId: high-availability-nexura
+              serviceName: prod-tardigitales-admin
+              arProjectId: high-availability-nexura
+              arRepository: cloud-run-images
+              buildServiceAccount: deploy-sa
+              region: us-central1
