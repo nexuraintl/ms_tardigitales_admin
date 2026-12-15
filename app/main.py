@@ -115,74 +115,16 @@ admin_router.include_router(certificados.router, prefix="/certificados", tags=["
 
 app.include_router(admin_router)
 
-# -------------------------------------------------------------
-# WORKER CONTINUO DE PROCESAMIENTO DE COLAS (DATABASE POLLING CONSUMER)
-# -------------------------------------------------------------
-async def _iniciar_queue_worker():
-    from app.services.queue_worker_service import queue_worker
-    await queue_worker.iniciar_worker()
-
-# HU-JCC-005: Tarea programada recurrente (Background Task Loop)
-async def _iniciar_tarea_programada_recurrente():
-    from app.config.queue_config import queue_config
-    from app.constants import DEFAULT_CLIENT_ID
-    import asyncio
-
-    client_id = DEFAULT_CLIENT_ID
-    from app.services.scheduler_service import scheduler_service
-    
-    await asyncio.sleep(10)
-    while True:
-        if not queue_config.SCHEDULER_ENABLED:
-            await asyncio.sleep(60)
-            continue
-
-        try:
-            print(f"[Scheduler] Ejecutando ciclo recurrente de emisión HU-JCC-005 (Intervalo DB: {queue_config.SCHEDULER_INTERVAL_SECONDS}s)...")
-            await scheduler_service.ejecutar_emision_recurrente(client_id=client_id)
-        except Exception as e:
-            print(f"[Scheduler] Error en ciclo de emisión recurrente: {e}")
-
-        await asyncio.sleep(queue_config.SCHEDULER_INTERVAL_SECONDS)
-
-# Watchdog supervisor: garantiza auto-recuperación de las tareas en segundo plano
-async def _supervisor_background_tasks():
-    import asyncio
-    await asyncio.sleep(30)
-    while True:
-        try:
-            from app.config.queue_config import queue_config
-            from app.services.queue_worker_service import queue_worker
-            from app.core.task_tracker import is_task_alive, create_tracked_task
-
-            # 1. Supervisar QueueWorker
-            if queue_config.WORKER_ENABLED:
-                if not is_task_alive("queue_worker") or not queue_worker.running:
-                    print("[Supervisor] Detectada inactividad o caída del QueueWorker. Reactivando automáticamente...")
-                    queue_worker.detener_worker()
-                    await asyncio.sleep(1)
-                    create_tracked_task(_iniciar_queue_worker(), name="queue_worker")
-
-            # 2. Supervisar Scheduler
-            if queue_config.SCHEDULER_ENABLED:
-                if not is_task_alive("scheduler_recurrente"):
-                    print("[Supervisor] Detectada inactividad del Scheduler. Reactivando...")
-                    create_tracked_task(_iniciar_tarea_programada_recurrente(), name="scheduler_recurrente")
-
-        except Exception as e:
-            print(f"[Supervisor] Error en ciclo de supervisión: {e}")
-
-        await asyncio.sleep(30)
-
 @app.on_event("startup")
 async def startup_event():
     from app.config.queue_config import queue_config
     from app.constants import DEFAULT_CLIENT_ID
     from app.repositories.tarjetas_repository import TarjetasRepository
-    from app.core.task_tracker import create_tracked_task
     from app.core.db_config import preload_config_cache
 
-    # 1. Cargar configuración dinámica de colas y parámetros globales desde la Base de Datos
+    # Cargar configuración dinámica de colas y parámetros globales desde la Base de Datos.
+    # Nota: Las tareas programadas y el consumo de colas se ejecutan mediante Cron externo
+    # (Cloud Scheduler -> /tardigitales/admin/colas/cron y endpoints *-cron) para compatibilidad total con Cloud Run.
     try:
         cid = DEFAULT_CLIENT_ID
         loaded_vars = await preload_config_cache(cid)
@@ -198,11 +140,6 @@ async def startup_event():
             print(f"[Config] Configuración de colas cargada desde MySQL (tn_tarjetavirtual_config_colas) para cliente {cid}.")
     except Exception as e:
         print(f"[Config] Usando configuración por defecto de colas en memoria ({e})")
-
-    # 2. Iniciar tareas en segundo plano protegidas contra recolección de basura
-    create_tracked_task(_iniciar_queue_worker(), name="queue_worker")
-    create_tracked_task(_iniciar_tarea_programada_recurrente(), name="scheduler_recurrente")
-    create_tracked_task(_supervisor_background_tasks(), name="task_supervisor")
 
 # Ruta informativa raíz
 @app.get("/", include_in_schema=False)
