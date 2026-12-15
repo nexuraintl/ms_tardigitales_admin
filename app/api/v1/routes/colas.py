@@ -22,6 +22,10 @@ cron_router = APIRouter(
     prefix="/colas",
     tags=["Admin - Colas y Procesos"],
 )
+global_cron_router = APIRouter(
+    prefix="/cron",
+    tags=["Admin - Cron y Tareas Programadas"],
+)
 repo = TarjetasRepository()
 
 # -----------------------------------------------------------------------------
@@ -445,8 +449,9 @@ async def _despachar_tarea_cron(
 
 # -----------------------------------------------------------------------------
 # 8. Alias Global de Cron (Cloud Scheduler) para tareas actuales y futuras
+#    Ruta canónica: POST /tardigitales/admin/cron/ejecutar?tarea=<nombre>
 # -----------------------------------------------------------------------------
-@cron_router.post("/cron")
+@global_cron_router.post("/ejecutar")
 async def ejecutar_cron_global(
     tarea: str = Query(..., description=f"Tarea a ejecutar: {', '.join(CRON_TAREAS_SOPORTADAS)}"),
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
