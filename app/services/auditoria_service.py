@@ -20,10 +20,19 @@ class AuditoriaService:
         codigo_http: int = 200,
     ) -> int:
 
-        if "contadores" in url and ("TarjetasDigitales" in url or "tarjetaContadores" in url):
-            url = "https://apitarjetas.jcc.gov.co/contadores/"
-        elif "sociedades" in url and ("TarjetasDigitales" in url or "tarjetaSociedades" in url):   
-            url = "https://apitarjetas.jcc.gov.co/sociedades/"         
+        if "TarjetasDigitales" in url or "tarjetaContadores" in url or "tarjetaSociedades" in url:
+            if "consultasall" in url:
+                url = "https://apitarjetas.jcc.gov.co/consultasall/"
+            elif "consultas" in url:
+                url = "https://apitarjetas.jcc.gov.co/consultas/"
+            elif "contadores" in url or "tarjetaContadores" in url:
+                url = "https://apitarjetas.jcc.gov.co/contadores/"
+            elif "sociedades" in url or "tarjetaSociedades" in url:
+                url = "https://apitarjetas.jcc.gov.co/sociedades/"
+            else:
+                suffix = url.split("TarjetasDigitales/", 1)[-1].lstrip("/")
+                if suffix:
+                    url = f"https://apitarjetas.jcc.gov.co/{suffix}"
 
         payload = build_auditoria_payload(
             client_id=client_id,
