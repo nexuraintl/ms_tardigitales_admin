@@ -3258,6 +3258,167 @@ class TarjetasRepository:
         finally:
             conn.close()
 
+    async def get_all_auditoria_movil(
+        self,
+        client_id: Optional[int] = None,
+        page: int = 1,
+        page_size: int = 10,
+        fecha_desde: Optional[str] = None,
+        fecha_hasta: Optional[str] = None,
+        servicio: Optional[str] = None,
+        metodo: Optional[str] = None,
+        codigo_http: Optional[str] = None,
+        tipo_tarjeta: Optional[str] = None,
+        texto: Optional[str] = None,
+        sort_dir: str = "desc",
+    ) -> Dict[str, Any]:
+        page_size = min(max(page_size, 1), 50000)
+        page = max(page, 1)
+        order_dir = "ASC" if str(sort_dir).strip().lower() == "asc" else "DESC"
+
+        conn = await get_client_connection(client_id)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_movil` (
+                      `id` int(11) NOT NULL AUTO_INCREMENT,
+                      `client_id` int(11) NOT NULL DEFAULT 20001,
+                      `fecha_creacion` timestamp NULL DEFAULT current_timestamp(),
+                      `servicio` varchar(120) NOT NULL,
+                      `endpoint` varchar(255) NOT NULL,
+                      `metodo` varchar(15) NOT NULL,
+                      `tipo_tarjeta` varchar(50) DEFAULT 'no_identificado',
+                      `codigo_http` int(11) NOT NULL DEFAULT 200,
+                      `duracion_ms` int(11) DEFAULT NULL,
+                      `correlation_id` varchar(100) DEFAULT NULL,
+                      `url` varchar(500) NOT NULL,
+                      `parametros_peticion` text DEFAULT NULL,
+                      `cuerpo_respuesta_peticion` longtext DEFAULT NULL,
+                      PRIMARY KEY (`id`),
+                      KEY `idx_auditoria_movil_client_fecha` (`client_id`, `fecha_creacion`),
+                      KEY `idx_auditoria_movil_servicio` (`servicio`),
+                      KEY `idx_auditoria_movil_http` (`codigo_http`),
+                      KEY `idx_auditoria_movil_tipo` (`tipo_tarjeta`),
+                      KEY `idx_auditoria_movil_corr` (`correlation_id`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+                    """
+                )
+
+                where_conditions = ["tam.client_id = %s"]
+                params: list = [client_id]
+
+                if fecha_desde and fecha_desde.strip():
+                    where_conditions.append("tam.fecha_creacion >= %s")
+                    params.append(fecha_desde.strip())
+
+                if fecha_hasta and fecha_hasta.strip():
+                    where_conditions.append("tam.fecha_creacion <= %s")
+                    params.append(fecha_hasta.strip())
+
+                if servicio and servicio.strip() and servicio != "Todos":
+                    where_conditions.append("tam.servicio = %s")
+                    params.append(servicio.strip())
+
+                if metodo and metodo.strip() and metodo != "Todos":
+                    where_conditions.append("UPPER(tam.metodo) = %s")
+                    params.append(metodo.strip().upper())
+
+                if codigo_http is not None and str(codigo_http).strip() != "" and str(codigo_http) != "Todos":
+                    http_val = str(codigo_http).strip()
+                    if http_val == "2":
+                        where_conditions.append("tam.codigo_http BETWEEN 200 AND 299")
+                    elif http_val == "4":
+                        where_conditions.append("tam.codigo_http BETWEEN 400 AND 499")
+                    elif http_val == "5":
+                        where_conditions.append("tam.codigo_http BETWEEN 500 AND 599")
+                    elif http_val == "0":
+                        where_conditions.append("(tam.codigo_http IS NULL OR tam.codigo_http = 0)")
+                    elif http_val.isdigit():
+                        where_conditions.append("tam.codigo_http = %s")
+                        params.append(int(http_val))
+
+                if tipo_tarjeta and tipo_tarjeta.strip() and tipo_tarjeta != "Todos":
+                    where_conditions.append("tam.tipo_tarjeta = %s")
+                    params.append(tipo_tarjeta.strip())
+
+                if texto and texto.strip():
+                    t = f"%{texto.strip()}%"
+                    where_conditions.append(
+                        "(tam.parametros_peticion LIKE %s OR tam.cuerpo_respuesta_peticion LIKE %s OR tam.url LIKE %s OR tam.endpoint LIKE %s OR tam.correlation_id LIKE %s)"
+                    )
+                    params.extend([t, t, t, t, t])
+
+                where_clause = " AND ".join(where_conditions)
+
+                count_query = f"""
+                    SELECT COUNT(*) as total
+                    FROM tn_tarjetavirtual_auditoria_movil tam
+                    WHERE {where_clause};
+                """
+                await cursor.execute(count_query, tuple(params))
+                count_result = await cursor.fetchone()
+                total_records = count_result['total'] if count_result else 0
+                total_pages = math.ceil(total_records / page_size) if total_records > 0 else 0
+
+                if total_records == 0:
+                    return {
+                        "data": [],
+                        "total": 0,
+                        "page": page,
+                        "page_size": page_size,
+                        "total_pages": 0
+                    }
+
+                offset = (page - 1) * page_size
+                data_query = f"""
+                    SELECT
+                        tam.id,
+                        DATE_FORMAT(tam.fecha_creacion, '%%Y-%%m-%%d %%H:%%i') AS fecha_hora,
+                        tam.servicio,
+                        tam.endpoint,
+                        tam.metodo,
+                        tam.tipo_tarjeta,
+                        tam.codigo_http,
+                        tam.duracion_ms,
+                        tam.correlation_id,
+                        tam.url,
+                        tam.parametros_peticion,
+                        tam.cuerpo_respuesta_peticion
+                    FROM tn_tarjetavirtual_auditoria_movil tam
+                    WHERE {where_clause}
+                    ORDER BY tam.fecha_creacion {order_dir}, tam.id {order_dir}
+                    LIMIT %s OFFSET %s;
+                """
+                data_params = tuple(params) + (page_size, offset)
+                await cursor.execute(data_query, data_params)
+                rows = await cursor.fetchall()
+
+                for item in rows:
+                    if item.get('cuerpo_respuesta_peticion'):
+                        try:
+                            item['cuerpo_respuesta_peticion'] = json.loads(item['cuerpo_respuesta_peticion'])
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    if item.get('parametros_peticion'):
+                        try:
+                            item['parametros_peticion'] = json.loads(item['parametros_peticion'])
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+                return {
+                    "data": rows,
+                    "total": total_records,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": total_pages
+                }
+        except Exception as e:
+            print(f"Error al obtener el listado de auditoría móvil: {e}")
+            raise e
+        finally:
+            conn.close()
+
     # =========================================================================
     # GESTIÓN DE LOTES Y COLA DE EMISIÓN MASIVA (HU-JCC-006)
     # =========================================================================
