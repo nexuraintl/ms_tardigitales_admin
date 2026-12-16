@@ -1582,6 +1582,48 @@ class TarjetasService:
                 tabla_afectada="jcc_auditoria_api",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    async def list_auditoria_movil(
+        self,
+        client_id: Optional[int] = None,
+        page: int = 1,
+        page_size: int = 10,
+        fecha_desde: Optional[str] = None,
+        fecha_hasta: Optional[str] = None,
+        servicio: Optional[str] = None,
+        metodo: Optional[str] = None,
+        codigo_http: Optional[str] = None,
+        tipo_tarjeta: Optional[str] = None,
+        texto: Optional[str] = None,
+        sort_dir: str = "desc",
+    ) -> Dict[str, Any]:
+        try:
+            page_size = min(max(page_size, 1), 50000)
+            return await self.repository.get_all_auditoria_movil(
+                client_id=client_id,
+                page=page,
+                page_size=page_size,
+                fecha_desde=fecha_desde,
+                fecha_hasta=fecha_hasta,
+                servicio=servicio,
+                metodo=metodo,
+                codigo_http=codigo_http,
+                tipo_tarjeta=tipo_tarjeta,
+                texto=texto,
+                sort_dir=sort_dir,
+            )
+        except PipelineException:
+            raise
+        except Exception as e:
+            print(f"[TarjetasService] Error al listar la auditoría móvil: {e}")
+            raise PipelineException(
+                etapa="REGISTRO_AUDITORIA",
+                mensaje="No fue posible cargar la lista de auditoría móvil.",
+                detalle_tecnico=str(e),
+                cliente_id=client_id,
+                tabla_afectada="tn_tarjetavirtual_auditoria_movil",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
     async def activar_tarjeta_movil(self, payload: ActivacionMovilRequestSchema) -> Dict[str, Any]:
         client_id = payload.client_id or 20001
         # 1. Obtener tarjeta por hash privado de activación
