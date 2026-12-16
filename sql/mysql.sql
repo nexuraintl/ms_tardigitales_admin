@@ -141,6 +141,27 @@ CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_api` (
   KEY `idx_auditoria_fecha` (`fecha_creacion`),
   KEY `idx_auditoria_tipo` (`tipo_tarjeta`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_movil` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `client_id` int(11) NOT NULL DEFAULT 20001,
+  `fecha_creacion` timestamp NULL DEFAULT current_timestamp(),
+  `servicio` varchar(120) NOT NULL,
+  `endpoint` varchar(255) NOT NULL,
+  `metodo` varchar(15) NOT NULL,
+  `tipo_tarjeta` varchar(50) DEFAULT 'no_identificado',
+  `codigo_http` int(11) NOT NULL DEFAULT 200,
+  `duracion_ms` int(11) DEFAULT NULL,
+  `correlation_id` varchar(100) DEFAULT NULL,
+  `url` varchar(500) NOT NULL,
+  `parametros_peticion` text DEFAULT NULL,
+  `cuerpo_respuesta_peticion` longtext DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_auditoria_movil_client_fecha` (`client_id`, `fecha_creacion`),
+  KEY `idx_auditoria_movil_servicio` (`servicio`),
+  KEY `idx_auditoria_movil_http` (`codigo_http`),
+  KEY `idx_auditoria_movil_tipo` (`tipo_tarjeta`),
+  KEY `idx_auditoria_movil_corr` (`correlation_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_emision_lotes` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `client_id` int(11) NOT NULL DEFAULT 20001,

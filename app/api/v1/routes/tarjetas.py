@@ -648,6 +648,40 @@ async def list_auditoria_api(
         cambiar_estado=cambiar_estado,
     )
 
+
+# Auditoría móvil (peticiones entrantes desde App Móvil a MS User)
+@router.get(
+    "/auditoria-movil/list",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(PERMISSIONS.AUDITORIA_API_REG))],
+)
+async def list_auditoria_movil(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    page: int = Query(1, ge=1, description="Número de página a consultar"),
+    page_size: int = Query(10, ge=1, le=50000, description="Cantidad de registros por página (máx 50000)"),
+    fecha_desde: Optional[str] = Query(None, description="Fecha y hora desde (YYYY-MM-DD HH:MM)"),
+    fecha_hasta: Optional[str] = Query(None, description="Fecha y hora hasta (YYYY-MM-DD HH:MM)"),
+    servicio: Optional[str] = Query(None, description="Clave del servicio móvil"),
+    metodo: Optional[str] = Query(None, description="Método HTTP (GET, POST)"),
+    codigo_http: Optional[str] = Query(None, description="Grupo HTTP (2, 4, 5, 0) o código exacto"),
+    tipo_tarjeta: Optional[str] = Query(None, description="Tipo de tarjeta (contadores, sociedades, no_identificado)"),
+    texto: Optional[str] = Query(None, description="Texto a buscar en petición, respuesta o correlación"),
+    sort_dir: str = Query("desc", description="Orden por fecha y hora (asc o desc)"),
+):
+    return await service.list_auditoria_movil(
+        client_id=client_id,
+        page=page,
+        page_size=page_size,
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        servicio=servicio,
+        metodo=metodo,
+        codigo_http=codigo_http,
+        tipo_tarjeta=tipo_tarjeta,
+        texto=texto,
+        sort_dir=sort_dir,
+    )
+
 # Contador creacion
 @router.post(
     '/contador/create',
