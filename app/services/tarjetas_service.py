@@ -108,9 +108,29 @@ class TarjetasService:
                 status_code=status.HTTP_404_NOT_FOUND
             )
 
+        item_jcc = result["data"]
+        tipo_dest = self.repository._normalizar_tipo_asociado_canon(
+            tipo if tipo else ("modificacion" if tipo_tarjeta == "sociedades" else "primeraVez")
+        )
+        validacion_existente = None
+        try:
+            doc_valid = str(
+                item_jcc.get("nit") if tipo_tarjeta == "sociedades" else item_jcc.get("no_documento")
+            ) or str(documento)
+            validacion_existente = await self.repository.consultar_estado_elegibilidad_duplicado(
+                documento_o_nit=doc_valid,
+                tipo_tarjeta=tipo_tarjeta,
+                client_id=client_id,
+                tipo_destino=tipo_dest,
+                no_expd=item_jcc.get("no_expd") or item_jcc.get("NO_EXPD")
+            )
+        except Exception as e_val:
+            print(f"[TarjetasService] Advertencia validando existencia en consult_registry: {e_val}")
+
         return {
             "status": "success",
-            "data": result["data"]
+            "data": item_jcc,
+            "validacion_existente": validacion_existente
         }
 
     async def list_tarjetas(
@@ -509,11 +529,19 @@ class TarjetasService:
             }
 
         tipo_asociado_key = tipo if tipo else "primeraVez"
+        tipo_dest_cont = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
         estado_tarjeta = EstadoTarjetaEnum.EMITIDA.value
         no_documento = item.get("no_documento")
+        expd_cont = item.get("no_expd") or item.get("NO_EXPD")
 
         try:
-            existe_contador = await self.repository.exists_accountant(no_documento, client_id)
+            valid_cont = await self.repository.consultar_estado_elegibilidad_duplicado(
+                documento_o_nit=str(no_documento or documento),
+                tipo_tarjeta="contadores",
+                client_id=client_id,
+                tipo_destino=tipo_dest_cont,
+                no_expd=expd_cont
+            )
         except PipelineException:
             raise
         except Exception as e:
@@ -527,9 +555,10 @@ class TarjetasService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-        if existe_contador:
-            tipo_dest_cont = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
-            if tipo_dest_cont == "duplicado":
+        if valid_cont.get("encontrada"):
+            if valid_cont.get("elegible"):
+                lbl_orig = valid_cont.get("tipo_actual_label") or "Primera vez"
+                lbl_dest = valid_cont.get("tipo_destino_label") or "Duplicado"
                 try:
                     res_dup = await self.engine.procesar_duplicado_existente(
                         documento_o_nit=str(no_documento or documento),
@@ -539,14 +568,14 @@ class TarjetasService:
                         usuario="admin",
                         ip="127.0.0.1",
                         origen="MANUAL",
-                        tipo_destino="duplicado",
-                        no_expd=item.get("no_expd") or item.get("NO_EXPD")
+                        tipo_destino=tipo_dest_cont,
+                        no_expd=expd_cont
                     )
                 except Exception as dup_err:
-                    print(f"[TarjetasService] Error actualizando contador a duplicado: {dup_err}")
+                    print(f"[TarjetasService] Error actualizando contador a {tipo_dest_cont}: {dup_err}")
                     raise PipelineException(
                         etapa="TABLA_PRINCIPAL",
-                        mensaje="Error al guardar la actualización a Duplicado. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        mensaje=f"Error al guardar la actualización a {lbl_dest}. Se conservó el registro anterior sin confirmar a MyJCC.",
                         detalle_tecnico=str(dup_err),
                         cliente_id=client_id,
                         tabla_afectada="tn_tarjetavirtual_contadores",
@@ -559,23 +588,16 @@ class TarjetasService:
                         "id": res_dup.get("tarjeta_id"),
                         "actualizado_duplicado": True,
                         "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
-                        "message": "Registro de contador actualizado a Duplicado exitosamente."
+                        "message": f"Registro de contador actualizado de {lbl_orig} a {lbl_dest} exitosamente."
                     }
 
-                if res_dup.get("ya_es_duplicado"):
-                    raise PipelineException(
-                        etapa="CHECK_EXISTENCIA",
-                        mensaje=f"El contador con número documento {no_documento} ya fue actualizado a Duplicado previamente.",
-                        cliente_id=client_id,
-                        tabla_afectada="tn_tarjetavirtual_contadores",
-                        status_code=status.HTTP_409_CONFLICT
-                    )
-
-                estado_act = res_dup.get("estado_actual") or "desconocido"
-                tipo_act = res_dup.get("tipo_actual") or "desconocido"
+            if valid_cont.get("motivo") == "estado_no_activo":
+                lbl_orig = valid_cont.get("tipo_actual_label") or valid_cont.get("tipo_actual") or ""
+                lbl_dest = valid_cont.get("tipo_destino_label") or tipo_dest_cont
+                estado_act = valid_cont.get("estado_actual") or "desconocido"
                 raise PipelineException(
                     etapa="CHECK_EXISTENCIA",
-                    mensaje=f"El contador con número documento {no_documento} ya está registrado ({tipo_act}, estado: {estado_act}). Para actualizar a Duplicado la tarjeta debe ser Primera vez y estar en estado Activa.",
+                    mensaje=f"El registro ya existe como {lbl_orig} (estado: {estado_act}). Para actualizar a {lbl_dest} la tarjeta debe estar en estado Activa.",
                     cliente_id=client_id,
                     tabla_afectada="tn_tarjetavirtual_contadores",
                     status_code=status.HTTP_409_CONFLICT
@@ -583,7 +605,7 @@ class TarjetasService:
 
             raise PipelineException(
                 etapa="CHECK_EXISTENCIA",
-                mensaje=f"El contador con número documento {no_documento} ya está registrado previamente.",
+                mensaje="El registro que intenta ingresar ya se encuentra registrado en el sistema.",
                 cliente_id=client_id,
                 tabla_afectada="tn_tarjetavirtual_contadores",
                 status_code=status.HTTP_409_CONFLICT
@@ -665,13 +687,19 @@ class TarjetasService:
             }
         
         tipo_asociado_key = tipo if tipo else "primeraVez"
+        tipo_dest_soc = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
         estado_tarjeta = EstadoTarjetaEnum.EMITIDA.value
         nit = item.get("nit") or documento
-
         expd = item.get("no_expd") or item.get("NO_EXPD")
 
         try:
-            existe_sociedad = await self.repository.exists_society(nit, client_id, no_expd=expd)
+            valid_soc = await self.repository.consultar_estado_elegibilidad_duplicado(
+                documento_o_nit=str(nit or documento),
+                tipo_tarjeta="sociedades",
+                client_id=client_id,
+                tipo_destino=tipo_dest_soc,
+                no_expd=expd
+            )
         except PipelineException:
             raise
         except Exception as e:
@@ -685,10 +713,10 @@ class TarjetasService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
-        if existe_sociedad:
-            tipo_dest_soc = self.repository._normalizar_tipo_asociado_canon(tipo_asociado_key)
-            if tipo_dest_soc in ("duplicado", "modificacion"):
-                lbl_dest_soc = "Modificación" if tipo_dest_soc == "modificacion" else "Duplicado"
+        if valid_soc.get("encontrada"):
+            if valid_soc.get("elegible"):
+                lbl_orig = valid_soc.get("tipo_actual_label") or "Primera vez"
+                lbl_dest = valid_soc.get("tipo_destino_label") or tipo_dest_soc
                 try:
                     res_dup = await self.engine.procesar_duplicado_existente(
                         documento_o_nit=str(nit or documento),
@@ -699,13 +727,13 @@ class TarjetasService:
                         ip="127.0.0.1",
                         origen="MANUAL",
                         tipo_destino=tipo_dest_soc,
-                        no_expd=item.get("no_expd") or item.get("NO_EXPD")
+                        no_expd=expd
                     )
                 except Exception as dup_err:
                     print(f"[TarjetasService] Error actualizando sociedad a {tipo_dest_soc}: {dup_err}")
                     raise PipelineException(
                         etapa="TABLA_PRINCIPAL",
-                        mensaje=f"Error al guardar la actualización a {lbl_dest_soc}. Se conservó el registro anterior sin confirmar a MyJCC.",
+                        mensaje=f"Error al guardar la actualización a {lbl_dest}. Se conservó el registro anterior sin confirmar a MyJCC.",
                         detalle_tecnico=str(dup_err),
                         cliente_id=client_id,
                         tabla_afectada="tn_tarjetavirtual_sociedades",
@@ -718,23 +746,16 @@ class TarjetasService:
                         "id": res_dup.get("tarjeta_id"),
                         "actualizado_duplicado": True,
                         "confirmado_myjcc": res_dup.get("confirmado_myjcc", False),
-                        "message": f"Registro de sociedad actualizado a {lbl_dest_soc} exitosamente."
+                        "message": f"Registro de sociedad actualizado de {lbl_orig} a {lbl_dest} exitosamente."
                     }
 
-                if res_dup.get("ya_es_duplicado"):
-                    raise PipelineException(
-                        etapa="CHECK_EXISTENCIA",
-                        mensaje=f"La sociedad con NIT {nit} ya fue actualizada a Duplicado previamente.",
-                        cliente_id=client_id,
-                        tabla_afectada="tn_tarjetavirtual_sociedades",
-                        status_code=status.HTTP_409_CONFLICT
-                    )
-
-                estado_act = res_dup.get("estado_actual") or "desconocido"
-                tipo_act = res_dup.get("tipo_actual") or "desconocido"
+            if valid_soc.get("motivo") == "estado_no_activo":
+                lbl_orig = valid_soc.get("tipo_actual_label") or valid_soc.get("tipo_actual") or ""
+                lbl_dest = valid_soc.get("tipo_destino_label") or tipo_dest_soc
+                estado_act = valid_soc.get("estado_actual") or "desconocido"
                 raise PipelineException(
                     etapa="CHECK_EXISTENCIA",
-                    mensaje=f"La sociedad con NIT {nit} ya está registrada ({tipo_act}, estado: {estado_act}). Para actualizar a Duplicado la tarjeta debe ser Primera vez y estar en estado Activa.",
+                    mensaje=f"El registro ya existe como {lbl_orig} (estado: {estado_act}). Para actualizar a {lbl_dest} la tarjeta debe estar en estado Activa.",
                     cliente_id=client_id,
                     tabla_afectada="tn_tarjetavirtual_sociedades",
                     status_code=status.HTTP_409_CONFLICT
@@ -742,7 +763,7 @@ class TarjetasService:
 
             raise PipelineException(
                 etapa="CHECK_EXISTENCIA",
-                mensaje=f"La sociedad con NIT {nit} ya está registrada previamente.",
+                mensaje="El registro que intenta ingresar ya se encuentra registrado en el sistema.",
                 cliente_id=client_id,
                 tabla_afectada="tn_tarjetavirtual_sociedades",
                 status_code=status.HTTP_409_CONFLICT

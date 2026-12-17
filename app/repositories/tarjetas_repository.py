@@ -2682,6 +2682,17 @@ class TarjetasRepository:
         val = int(digits)
         return val if val > 0 else None
 
+    @staticmethod
+    def _label_tipo_asociado(valor: Any) -> str:
+        canon = TarjetasRepository._normalizar_tipo_asociado_canon(valor)
+        labels = {
+            "primeraVez": "Primera vez",
+            "duplicado": "Duplicado",
+            "sustitucion": "Sustitución",
+            "modificacion": "Modificación",
+        }
+        return labels.get(canon, str(valor or "").strip() or "Primera vez")
+
     @classmethod
     def _es_transicion_tipo_permitida(cls, tipo_norm: str, tipo_actual: Any, tipo_destino: Any) -> bool:
         """
@@ -2691,6 +2702,7 @@ class TarjetasRepository:
           * sustitucion -> duplicado
         - Sociedades:
           * primeraVez  -> duplicado
+          * primeraVez  -> modificacion
           * duplicado   -> modificacion
         """
         actual = cls._normalizar_tipo_asociado_canon(tipo_actual)
@@ -2699,12 +2711,62 @@ class TarjetasRepository:
             if destino == "duplicado":
                 return actual == "primeraVez"
             if destino == "modificacion":
-                return actual == "duplicado"
+                return actual in ("primeraVez", "duplicado")
             return False
         else:
             if destino == "duplicado":
                 return actual in ("primeraVez", "sustitucion")
             return False
+
+    async def filter_by_expediente(
+        self,
+        items: List[Dict[str, Any]],
+        tipo_tarjeta: str = "contadores",
+        client_id: Optional[int] = None
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Para la sonda (duplicado, modificacion, sustitucion): valida existencia en BD
+        exclusivamente mediante no_expd y separa en (pendientes_nuevos, existentes).
+        """
+        if not items:
+            return [], []
+
+        tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
+        tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
+
+        expds_consulta: List[int] = []
+        for it in items:
+            expd_int = self._extraer_no_expd_int(None, it)
+            if expd_int:
+                expds_consulta.append(expd_int)
+
+        existentes_set = set()
+        if expds_consulta:
+            unique_expds = list(dict.fromkeys(expds_consulta))
+            conn = await get_client_connection(client_id)
+            try:
+                async with conn.cursor() as cursor:
+                    placeholders = ", ".join(["%s"] * len(unique_expds))
+                    await cursor.execute(
+                        f"SELECT DISTINCT no_expd FROM {tabla} WHERE no_expd IN ({placeholders})",
+                        tuple(unique_expds)
+                    )
+                    rows = await cursor.fetchall()
+                    for r in (rows or []):
+                        if r and r[0] is not None:
+                            existentes_set.add(int(r[0]))
+            finally:
+                conn.close()
+
+        pendientes: List[Dict[str, Any]] = []
+        existentes: List[Dict[str, Any]] = []
+        for it in items:
+            expd_int = self._extraer_no_expd_int(None, it)
+            if expd_int and expd_int in existentes_set:
+                existentes.append(it)
+            else:
+                pendientes.append(it)
+        return pendientes, existentes
 
     async def consultar_estado_elegibilidad_duplicado(
         self,
@@ -2715,18 +2777,31 @@ class TarjetasRepository:
         no_expd: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
-        Verifica sin bloquear la fila si el titular existe en BD (priorizando no_expd)
-        y cumple las condiciones de la HU para transicionar al tipo destino con estado='Activa':
+        Verifica sin bloquear la fila si el titular existe en BD (por no_expd en
+        duplicado/modificacion/sustitucion) y evalúa si cumple las condiciones de la HU
+        para transicionar al tipo destino con estado='Activa':
         - Contadores: primeraVez -> duplicado | sustitucion -> duplicado
-        - Sociedades: primeraVez -> duplicado | duplicado -> modificacion
+        - Sociedades: primeraVez -> duplicado | primeraVez -> modificacion | duplicado -> modificacion
         """
         tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
         tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
         doc_limpio = self._limpiar_doc_busqueda(documento_o_nit, tipo_norm)
         expd_int = self._extraer_no_expd_int(no_expd)
         destino_canon = self._normalizar_tipo_asociado_canon(tipo_destino or "duplicado")
+        destino_label = self._label_tipo_asociado(destino_canon)
+        validar_estricto_por_expd = destino_canon in ("duplicado", "modificacion", "sustitucion") and bool(expd_int)
+
         if not expd_int and not doc_limpio:
-            return {"encontrada": False, "elegible": False, "ya_es_duplicado": False}
+            return {
+                "encontrada": False,
+                "elegible": False,
+                "mismo_tipo": False,
+                "ya_es_duplicado": False,
+                "ya_tiene_tipo_destino": False,
+                "tipo_destino": destino_canon,
+                "tipo_destino_label": destino_label,
+                "motivo": "no_existe"
+            }
 
         conn = await get_client_connection(client_id)
         try:
@@ -2745,7 +2820,7 @@ class TarjetasRepository:
                     )
                     row = await cursor.fetchone()
 
-                if not row and doc_limpio:
+                if not row and not validar_estricto_por_expd and doc_limpio:
                     if tipo_norm == "sociedades":
                         await cursor.execute(
                             """
@@ -2771,25 +2846,47 @@ class TarjetasRepository:
                     row = await cursor.fetchone()
 
                 if not row:
-                    return {"encontrada": False, "elegible": False, "ya_es_duplicado": False}
+                    return {
+                        "encontrada": False,
+                        "elegible": False,
+                        "mismo_tipo": False,
+                        "ya_es_duplicado": False,
+                        "ya_tiene_tipo_destino": False,
+                        "tipo_destino": destino_canon,
+                        "tipo_destino_label": destino_label,
+                        "motivo": "no_existe"
+                    }
 
                 tipo_actual_canon = self._normalizar_tipo_asociado_canon(row.get("tipo_asociado"))
+                tipo_actual_label = self._label_tipo_asociado(tipo_actual_canon)
                 estado_actual = str(row.get("estado") or "").strip().lower()
                 ya_tiene_destino = (tipo_actual_canon == destino_canon)
-                elegible = (
-                    self._es_transicion_tipo_permitida(tipo_norm, tipo_actual_canon, destino_canon)
-                    and estado_actual == "activa"
-                )
+                transicion_ok = self._es_transicion_tipo_permitida(tipo_norm, tipo_actual_canon, destino_canon)
+                elegible = transicion_ok and estado_actual == "activa"
+
+                if ya_tiene_destino:
+                    motivo = "mismo_tipo"
+                elif elegible:
+                    motivo = "elegible"
+                elif transicion_ok and estado_actual != "activa":
+                    motivo = "estado_no_activo"
+                else:
+                    motivo = "transicion_no_permitida"
+
                 return {
                     "encontrada": True,
                     "tarjeta_id": row["id"],
                     "no_expd": row.get("no_expd"),
-                    "tipo_actual": row.get("tipo_asociado"),
+                    "tipo_actual": tipo_actual_canon,
+                    "tipo_actual_label": tipo_actual_label,
                     "tipo_destino": destino_canon,
+                    "tipo_destino_label": destino_label,
                     "estado_actual": row.get("estado"),
+                    "mismo_tipo": ya_tiene_destino,
                     "elegible": elegible,
                     "ya_es_duplicado": ya_tiene_destino,
                     "ya_tiene_tipo_destino": ya_tiene_destino,
+                    "motivo": motivo,
                 }
         finally:
             conn.close()
@@ -2845,6 +2942,7 @@ class TarjetasRepository:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute("START TRANSACTION")
                 try:
+                    validar_estricto_por_expd = destino_canon in ("duplicado", "modificacion", "sustitucion") and bool(expd_int)
                     actual = None
                     if expd_int:
                         await cursor.execute(
@@ -2859,7 +2957,7 @@ class TarjetasRepository:
                         )
                         actual = await cursor.fetchone()
 
-                    if not actual and doc_limpio:
+                    if not actual and not validar_estricto_por_expd and doc_limpio:
                         if tipo_norm == "sociedades":
                             await cursor.execute(
                                 """
@@ -2920,15 +3018,17 @@ class TarjetasRepository:
                             "motivo": "no_cumple_condicion"
                         }
 
+                    version_firma = int(await self._get_active_version_firma(cursor))
                     diff = self._preparar_actualizacion_campos_jcc(tipo_norm, actual, data_jcc)
-                    set_clauses = ["tipo_asociado = %s"] + diff["set_clauses"]
-                    params: List[Any] = [destino_canon] + diff["params"]
+                    set_clauses = ["tipo_asociado = %s", "version_firma = %s"] + diff["set_clauses"]
+                    params: List[Any] = [destino_canon, version_firma] + diff["params"]
 
                     update_sql = f"UPDATE {tabla} SET {', '.join(set_clauses)} WHERE id = %s"
                     await cursor.execute(update_sql, tuple(params + [tarjeta_id]))
 
-                    if diff["hubo_cambio"]:
-                        campos_json = json.dumps(diff["campos_modificados"], ensure_ascii=False)
+                    debe_registrar_historial_act = (origen_norm == "MANUAL") or diff["hubo_cambio"]
+                    if debe_registrar_historial_act:
+                        campos_json = json.dumps(diff["campos_modificados"], ensure_ascii=False) if diff["campos_modificados"] else None
                         await cursor.execute(
                             """
                             INSERT INTO tn_tarjetavirtual_actualizaciones_historial
