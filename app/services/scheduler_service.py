@@ -107,46 +107,48 @@ class SchedulerService:
                     # Mapeo de datos completos recibidos en la llamada masiva
                     precargados_map = {str(item.get("no_documento", "")).strip(): item for item in disponibles if item.get("no_documento")}
 
-                    # Filtrar contadores que ya cuentan con tarjeta emitida en el sistema
-                    docs = await self.repository.filter_unregistered_accountants(docs_todos, cid)
+                    # HU: En sonda, duplicado y sustitucion validan existencia por número de expediente (no_expd)
+                    if tipo in ("duplicado", "sustitucion"):
+                        pendientes_items, existentes_items = await self.repository.filter_by_expediente(disponibles, "contadores", cid)
+                        docs = [str(it.get("no_documento", "")).strip() for it in pendientes_items if it.get("no_documento")]
 
-                    # HU Actualización de tipo en registros existentes (Contadores: Primera vez/Sustitución -> Duplicado)
-                    if tipo == "duplicado":
-                        docs_nuevos_set = set(docs)
-                        docs_existentes = [d for d in docs_todos if d not in docs_nuevos_set]
-                        actualizados_dup_cont = 0
-                        for doc_ex in docs_existentes:
-                            item_ex = precargados_map.get(doc_ex)
-                            expd_ex = (item_ex.get("no_expd") or item_ex.get("NO_EXPD")) if isinstance(item_ex, dict) else None
-                            try:
-                                res_dup = await self.engine.procesar_duplicado_existente(
-                                    documento_o_nit=doc_ex,
-                                    tipo_tarjeta="contadores",
-                                    item_jcc=item_ex,
-                                    client_id=cid,
-                                    usuario="Sistema Programado",
-                                    ip="127.0.0.1",
-                                    origen="AUTOMATICO",
-                                    tipo_destino="duplicado",
-                                    no_expd=expd_ex
-                                )
-                                if res_dup.get("actualizado"):
-                                    actualizados_dup_cont += 1
-                                    resumen["actualizados_duplicado"] += 1
-                                    resumen["procesados_contadores"] += 1
-                            except Exception as dup_err:
-                                logger.error(f"[SchedulerService] Error actualizando duplicado contador {doc_ex}: {dup_err}")
-                                resumen["errores"] += 1
-                                resumen["errores_detalle"].append(f"Contador duplicado {doc_ex}: {str(dup_err)}")
+                        if tipo == "duplicado" and existentes_items:
+                            actualizados_dup_cont = 0
+                            for item_ex in existentes_items:
+                                doc_ex = str(item_ex.get("no_documento", "")).strip()
+                                expd_ex = item_ex.get("no_expd") or item_ex.get("NO_EXPD")
+                                try:
+                                    res_dup = await self.engine.procesar_duplicado_existente(
+                                        documento_o_nit=doc_ex,
+                                        tipo_tarjeta="contadores",
+                                        item_jcc=item_ex,
+                                        client_id=cid,
+                                        usuario="Sistema Programado",
+                                        ip="127.0.0.1",
+                                        origen="AUTOMATICO",
+                                        tipo_destino="duplicado",
+                                        no_expd=expd_ex
+                                    )
+                                    if res_dup.get("actualizado"):
+                                        actualizados_dup_cont += 1
+                                        resumen["actualizados_duplicado"] += 1
+                                        resumen["procesados_contadores"] += 1
+                                except Exception as dup_err:
+                                    logger.error(f"[SchedulerService] Error actualizando duplicado contador {doc_ex or expd_ex}: {dup_err}")
+                                    resumen["errores"] += 1
+                                    resumen["errores_detalle"].append(f"Contador duplicado {doc_ex or expd_ex}: {str(dup_err)}")
 
-                        if actualizados_dup_cont > 0:
-                            resumen["detalles"].append({
-                                "tipo": tipo,
-                                "tipo_tarjeta": "contadores",
-                                "total_actualizados_duplicado": actualizados_dup_cont,
-                                "estado": "DUPLICADOS_ACTUALIZADOS"
-                            })
-                            logger.info(f"[SchedulerService] {actualizados_dup_cont} contadores actualizados de Primera vez a Duplicado.")
+                            if actualizados_dup_cont > 0:
+                                resumen["detalles"].append({
+                                    "tipo": tipo,
+                                    "tipo_tarjeta": "contadores",
+                                    "total_actualizados_duplicado": actualizados_dup_cont,
+                                    "estado": "DUPLICADOS_ACTUALIZADOS"
+                                })
+                                logger.info(f"[SchedulerService] {actualizados_dup_cont} contadores actualizados a Duplicado.")
+                    else:
+                        # Filtrar contadores que ya cuentan con tarjeta emitida en el sistema
+                        docs = await self.repository.filter_unregistered_accountants(docs_todos, cid)
 
                     if not docs:
                         logger.info(f"[SchedulerService] Contadores ({tipo}): Los {len(docs_todos)} registros reportados por JCC ya cuentan con tarjeta emitida. Omitiendo creación de lote.")
@@ -265,13 +267,9 @@ class SchedulerService:
                     if not disponibles or not consulta.get("encontrado"):
                         continue
 
-                    # Filtrar sociedades que ya cuentan con tarjeta en el sistema (por raíz de NIT, DV o expediente)
-                    pendientes = await self.repository.filter_unregistered_societies(disponibles, cid)
-
-                    # HU Actualización de tipo en registros existentes (Sociedades: Primera vez -> Duplicado | Duplicado -> Modificación)
+                    # HU: En sonda, duplicado y modificacion validan existencia por número de expediente (no_expd)
                     if tipo in ("duplicado", "modificacion"):
-                        pendientes_ids = {id(x) for x in pendientes}
-                        existentes_items = [x for x in disponibles if id(x) not in pendientes_ids]
+                        pendientes, existentes_items = await self.repository.filter_by_expediente(disponibles, "sociedades", cid)
                         actualizados_dup_soc = 0
                         for item_ex in existentes_items:
                             nit_ex = str(item_ex.get("nit") or item_ex.get("NIT", "")).strip()
@@ -307,6 +305,9 @@ class SchedulerService:
                                 "estado": "TRANSICIONES_ACTUALIZADAS"
                             })
                             logger.info(f"[SchedulerService] {actualizados_dup_soc} sociedades actualizadas a {tipo}.")
+                    else:
+                        # Filtrar sociedades que ya cuentan con tarjeta en el sistema (por raíz de NIT, DV o expediente)
+                        pendientes = await self.repository.filter_unregistered_societies(disponibles, cid)
 
                     if not pendientes:
                         logger.info(f"[SchedulerService] Sociedades ({tipo}): Los {len(disponibles)} registros reportados por JCC ya cuentan con tarjeta emitida. Omitiendo creación de lote.")
