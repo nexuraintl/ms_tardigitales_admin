@@ -242,7 +242,7 @@ class JccClient:
 
     async def consultar_all(
         self,
-        documento: str,
+        no_expd: Any,
         tipo_tarjeta: str = "contadores",
         client_id: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -250,14 +250,14 @@ class JccClient:
         Consulta el endpoint /consultasall/ de la API JCC (a través del puente PHP VPN si está activo).
         A diferencia de /contadores/ y /sociedades/, este endpoint retorna los datos actualizados
         incluso cuando la tarjeta digital ya fue activada.
-        Payload esperado por JCC:
-          {"tipo": "contador" | "sociedad", "documento": "<documento_limpio>"}
+        Payload esperado por JCC (la clave JSON sigue siendo "documento", pero recibe el número de expediente):
+          {"tipo": "contador" | "sociedad", "documento": "<no_expd>"}
         Respuesta esperada de JCC:
-          {"resultado": [{...}]}
+          {"resultado": [{...}], "pdf": "<base64 | mensaje>"}
         """
         tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
         tipo_payload = "sociedad" if tipo_norm == "sociedades" else "contador"
-        documento_limpio = self._limpiar_documento(documento, tipo_norm) if documento else ""
+        no_expd_limpio = "".join(c for c in str(no_expd).strip() if c.isdigit()) if no_expd is not None else ""
 
         resolved_client_id = client_id or DEFAULT_CLIENT_ID
         base_url, host_header = await get_jcc_api_base_url(resolved_client_id)
@@ -268,7 +268,7 @@ class JccClient:
 
         payload = {
             "tipo": tipo_payload,
-            "documento": documento_limpio
+            "documento": no_expd_limpio
         }
 
         headers = {
@@ -359,9 +359,9 @@ class JccClient:
                         "nombres": raw_item.get("NOMBRES") or raw_item.get("nombres"),
                         "primer_apellido": raw_item.get("PRIMER_APELLIDO") or raw_item.get("primer_apellido"),
                         "segundo_apellido": raw_item.get("SEGUNDO_APELLIDO") or raw_item.get("segundo_apellido"),
-                        "no_expd": raw_item.get("NO_EXPD") or raw_item.get("EXPEDIENTE") or raw_item.get("no_expd"),
+                        "no_expd": raw_item.get("NO_EXPD") or raw_item.get("EXPEDIENTE") or raw_item.get("no_expd") or no_expd_limpio,
                         "tipo_documento": raw_item.get("TIPO_DOCUMENTO") or raw_item.get("tipo_documento"),
-                        "no_documento": str(raw_no_doc) if raw_no_doc is not None else documento_limpio,
+                        "no_documento": str(raw_no_doc) if raw_no_doc is not None else None,
                         "raw_no_documento": raw_no_doc,
                         "universidad": raw_item.get("UNIVERSIDAD") or raw_item.get("universidad"),
                         "estado_contador": raw_item.get("ESTADO_CONTADOR") or raw_item.get("estado_contador"),
@@ -374,13 +374,14 @@ class JccClient:
                         "seccional": raw_item.get("SECCIONAL") or raw_item.get("seccional"),
                         "correo": raw_item.get("EMAIL") or raw_item.get("CORREO") or raw_item.get("correo"),
                         "razon_social": raw_item.get("RAZON_SOCIAL") or raw_item.get("razon_social"),
-                        "nit": str(raw_nit) if raw_nit is not None else documento_limpio,
+                        "nit": str(raw_nit) if raw_nit is not None else None,
                         "raw_nit": raw_nit,
                         "tipo_sociedad": raw_item.get("TIPO_SOCIEDAD") or raw_item.get("tipo_sociedad"),
                         "inscripcion": raw_item.get("INSCRIPCION") or raw_item.get("inscripcion"),
                         "estado_sociedad": raw_item.get("ESTADO_SOCIEDAD") or raw_item.get("estado_sociedad"),
                         "estado_solicitud": raw_item.get("ESTADO_SOLICITUD") or raw_item.get("estado_solicitud"),
                         "tipo_solicitud": raw_item.get("TIPO_SOLICITUD") or raw_item.get("tipo_solicitud"),
+                        "tipo_tarjeta": raw_item.get("TIPO_TARJETA") or raw_item.get("tipo_tarjeta"),
                         "representante_legal": raw_item.get("REPRESENTANTE_LEGAL") or raw_item.get("representante_legal"),
                         "foto": foto_b64,
                         "pdf": foto_b64

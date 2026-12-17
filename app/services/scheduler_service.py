@@ -748,15 +748,15 @@ class SchedulerService:
 
                 for card in tarjetas:
                     tarjeta_id = card.get("id")
-                    raw_doc = str(card.get("documento_o_nit") or "").strip()
-                    doc_limpio = self.jcc_client._limpiar_documento(raw_doc, tipo_tarjeta)
-                    if not doc_limpio or not doc_limpio.isdigit():
+                    raw_expd = str(card.get("no_expd") or "").strip()
+                    expd_limpio = "".join(c for c in raw_expd if c.isdigit())
+                    if not expd_limpio:
                         resumen["documentos_invalidos"] += 1
                         continue
 
                     try:
                         consulta = await self.jcc_client.consultar_all(
-                            documento=raw_doc,
+                            no_expd=expd_limpio,
                             tipo_tarjeta=tipo_tarjeta,
                             client_id=cid
                         )
@@ -764,7 +764,7 @@ class SchedulerService:
                         if not consulta or consulta.get("es_error_conexion"):
                             err_msg = (consulta.get("error") if consulta else "Fallo de comunicación con MYJCC")
                             resumen["errores"] += 1
-                            resumen["errores_detalle"].append(f"{tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {err_msg}")
+                            resumen["errores_detalle"].append(f"{tipo_tarjeta} #{tarjeta_id} (expd {expd_limpio}): {err_msg}")
                             continue
 
                         item_jcc = consulta.get("data")
@@ -789,7 +789,7 @@ class SchedulerService:
                             resumen["actualizaciones"].append({
                                 "tarjeta_id": tarjeta_id,
                                 "tipo_tarjeta": tipo_tarjeta,
-                                "documento": doc_limpio,
+                                "no_expd": expd_limpio,
                                 "hubo_cambio_publico": bool(res_upd.get("hubo_cambio_publico")),
                                 "campos_modificados": res_upd.get("campos_modificados") or []
                             })
@@ -798,12 +798,12 @@ class SchedulerService:
 
                     except Exception as card_err:
                         logger.error(
-                            f"[SchedulerService] Error actualizando datos de {tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {card_err}",
+                            f"[SchedulerService] Error actualizando datos de {tipo_tarjeta} #{tarjeta_id} (expd {expd_limpio}): {card_err}",
                             exc_info=True
                         )
                         resumen["errores"] += 1
                         resumen["errores_detalle"].append(
-                            f"{tipo_tarjeta} #{tarjeta_id} ({doc_limpio}): {str(card_err)}"
+                            f"{tipo_tarjeta} #{tarjeta_id} (expd {expd_limpio}): {str(card_err)}"
                         )
 
             resumen["total_consultados"] = resumen["contadores_consultados"] + resumen["sociedades_consultadas"]
