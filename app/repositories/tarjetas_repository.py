@@ -4084,7 +4084,7 @@ class TarjetasRepository:
         try:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 query = f"""
-                    SELECT id, {doc_col} AS documento_o_nit, {reg_col} AS matricula_o_inscripcion, estado
+                    SELECT id, no_expd, {doc_col} AS documento_o_nit, {reg_col} AS matricula_o_inscripcion, estado
                     FROM {tabla}
                     WHERE estado IN ('Activa', 'Emitida')
                     ORDER BY id ASC
