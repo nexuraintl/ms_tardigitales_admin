@@ -68,6 +68,7 @@ class PERMISSIONS:
     CERT_LISTADO = "certListado"
     CERT_DESCARGAR = "certDescargar"
     CERT_DETALLE = "certDetalle"
+    CERT_EXPORTAR_CSV = "certExportarCsv"
 
     # 9. Branding Contadores
     BRAND_CONT_VER = "brandContVer"
@@ -90,6 +91,7 @@ class PERMISSIONS:
 
     # 13. Auditoría API
     AUDITORIA_API_REG = "auditoriaApiReg"
+    AUDITORIA_MOVIL_REG = "auditoriaMovilReg"
 
     # 14. Plantilla de activación
     PLANT_ACT_CONTADORES = "plantActContadores"
