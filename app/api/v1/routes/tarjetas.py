@@ -653,7 +653,7 @@ async def list_auditoria_api(
 @router.get(
     "/auditoria-movil/list",
     response_model=Dict[str, Any],
-    dependencies=[Depends(require_permission(PERMISSIONS.AUDITORIA_API_REG))],
+    dependencies=[Depends(require_permission(PERMISSIONS.AUDITORIA_MOVIL_REG))],
 )
 async def list_auditoria_movil(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
