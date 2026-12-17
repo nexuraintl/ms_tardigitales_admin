@@ -120,7 +120,7 @@ class CertificadoPdfService:
           inmediatamente anterior o del año en curso (anio_minimo = anio_actual - 1).
         - Del 2 de marzo al 31 de diciembre: se exige actualización del año en curso
           (anio_minimo = anio_actual).
-        Retorna True cuando anio(CON_FECHA_ACTUALIZACION) < anio_minimo.
+        Retorna True cuando anio(CON_FECHA_ACTUALIZACION / SOC_FECHA_ACTUALIZACION) < anio_minimo.
         """
         fecha_act = cls._parse_date_only(fecha_actualizacion_val)
         if not fecha_act:
@@ -256,15 +256,20 @@ class CertificadoPdfService:
             []
         )
 
-        # Fecha de actualización de registro (solo contadores)
-        fecha_actualizacion_raw = (
-            detalles.get("CON_FECHA_ACTUALIZACION") or
-            cert_data.get("CON_FECHA_ACTUALIZACION") or
-            cert_data.get("updatedAt")
-        )
-        mostrar_aviso_actualizacion = (
-            is_contador and self._requiere_aviso_actualizacion(fecha_actualizacion_raw)
-        )
+        # Fecha de actualización de registro (contadores y sociedades)
+        if is_contador:
+            fecha_actualizacion_raw = (
+                detalles.get("CON_FECHA_ACTUALIZACION") or
+                cert_data.get("CON_FECHA_ACTUALIZACION") or
+                cert_data.get("updatedAt")
+            )
+        else:
+            fecha_actualizacion_raw = (
+                detalles.get("SOC_FECHA_ACTUALIZACION") or
+                cert_data.get("SOC_FECHA_ACTUALIZACION") or
+                cert_data.get("updatedAt")
+            )
+        mostrar_aviso_actualizacion = self._requiere_aviso_actualizacion(fecha_actualizacion_raw)
 
         # Fecha de expedición
         fecha_raw = (
@@ -430,10 +435,12 @@ class CertificadoPdfService:
         # 7b. Aviso de incumplimiento de obligación anual de actualización de datos
         y_p3_top = 313.0
         if mostrar_aviso_actualizacion:
-            p_aviso = Paragraph(
-                "EL CONTADOR PÚBLICO NO HA CUMPLIDO CON LA OBLIGACIÓN ANUAL DE ACTUALIZAR LOS DATOS REGISTRADOS.",
-                style_body,
+            texto_aviso = (
+                "EL CONTADOR PÚBLICO NO HA CUMPLIDO CON LA OBLIGACIÓN ANUAL DE ACTUALIZAR LOS DATOS REGISTRADOS."
+                if is_contador
+                else "LA ENTIDAD PRESTADORA DE SERVICIOS CONTABLES NO HA CUMPLIDO CON LA OBLIGACIÓN ANUAL DE ACTUALIZAR LOS DATOS"
             )
+            p_aviso = Paragraph(texto_aviso, style_body)
             w_aviso, h_aviso = p_aviso.wrap(width_body, 40)
             y_aviso_top = min(342.0, y_ant_bottom - 10.0)
             p_aviso.drawOn(c, x_left, y_aviso_top - h_aviso)
