@@ -1258,18 +1258,21 @@ class TarjetasService:
                 status_code=status.HTTP_404_NOT_FOUND
             )
 
-        doc_registro = str(tarjeta.get("nit") if tipo_norm == "sociedades" else tarjeta.get("no_documento") or "").strip()
-        if not doc_registro:
+        no_expd_raw = str(tarjeta.get("no_expd") or "").strip()
+        no_expd_limpio = "".join(c for c in no_expd_raw if c.isdigit())
+        if not no_expd_limpio:
             raise PipelineException(
-                etapa="DOCUMENTO_INVALIDO",
-                mensaje="El registro seleccionado no cuenta con un número de identificación válido para consultar MYJCC.",
+                etapa="EXPEDIENTE_INVALIDO",
+                mensaje="El registro seleccionado no cuenta con un número de expediente válido para consultar MYJCC.",
                 cliente_id=client_id,
                 status_code=status.HTTP_400_BAD_REQUEST
             )
 
+        doc_registro = str(tarjeta.get("nit") if tipo_norm == "sociedades" else tarjeta.get("no_documento") or "").strip()
+
         try:
             consulta = await self.jcc_client.consultar_all(
-                documento=doc_registro,
+                no_expd=no_expd_limpio,
                 tipo_tarjeta=tipo_norm,
                 client_id=client_id
             )
@@ -1294,10 +1297,9 @@ class TarjetasService:
         item_jcc = consulta.get("data")
         if not consulta.get("encontrado") or not item_jcc:
             tipo_lbl = "Sociedad" if tipo_norm == "sociedades" else "Contador público"
-            doc_lbl = "NIT" if tipo_norm == "sociedades" else "cédula de ciudadanía"
             raise PipelineException(
                 etapa="SIN_INFORMACION_MYJCC",
-                mensaje=f"No se encontró información en MYJCC para el {tipo_lbl} con {doc_lbl} {doc_registro}. No se realizó ningún cambio en los datos del registro.",
+                mensaje=f"No se encontró información en MYJCC para el {tipo_lbl} con expediente {no_expd_limpio}. No se realizó ningún cambio en los datos del registro.",
                 cliente_id=client_id,
                 status_code=status.HTTP_404_NOT_FOUND
             )
