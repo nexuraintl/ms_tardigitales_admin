@@ -272,7 +272,7 @@ class PdfGeneratorService:
         val_resolucion = str(tarjeta.get("resolucion") or tarjeta.get("resolucion_inscripcion") or ("289" if tipo_tarjeta == "contadores" else "0142"))
         val_nombre = str(tarjeta.get("nombre_completo") or tarjeta.get("razon_social") or tarjeta.get("solicitante") or ("Andrés Felipe Torres Cárdenas" if tipo_tarjeta == "contadores" else "Innovación Financiera y Tributaria S.A.S."))
         val_documento = str(tarjeta.get("no_documento") or tarjeta.get("nit") or tarjeta.get("documento") or ("1.053.892.146" if tipo_tarjeta == "contadores" else "901482310-5"))
-        for pfx in ["CC", "C.C.", "NIT", "CE", "TI"]:
+        for pfx in ["CC", "C.C.", "NIT", "CE", "C.E.", "PPT", "TI"]:
             if val_documento.upper().startswith(pfx):
                 val_documento = val_documento[len(pfx):].strip(": ").strip()
         val_ies = str(tarjeta.get("universidad") or tarjeta.get("tipo_sociedad") or ("Universidad de La Salle" if tipo_tarjeta == "contadores" else "Sociedad de Contadores"))
@@ -280,7 +280,18 @@ class PdfGeneratorService:
         # Etiquetas dinámicas según tipo
         lbl_tarjeta = "Tarjeta profesional" if tipo_tarjeta == "contadores" else "Número de registro"
         lbl_nombre = "Nombre" if tipo_tarjeta == "contadores" else "Razón social"
-        lbl_doc = "Cédula de ciudadanía" if tipo_tarjeta == "contadores" else "NIT"
+        if tipo_tarjeta == "contadores":
+            tdoc_norm = str(tarjeta.get("tipo_documento") or "CC").strip().upper()
+            if tdoc_norm in ("CE", "C.E.", "CEDULA DE EXTRANJERIA", "CÉDULA DE EXTRANJERÍA") or "EXTRANJER" in tdoc_norm:
+                lbl_doc = "Cédula de extranjería"
+            elif tdoc_norm == "PPT" or "PPT" in tdoc_norm:
+                lbl_doc = "PPT"
+            elif tdoc_norm in ("CC", "C.C.", "CEDULA", "CEDULA DE CIUDADANIA", "CÉDULA DE CIUDADANÍA", ""):
+                lbl_doc = "Cédula de ciudadanía"
+            else:
+                lbl_doc = tdoc_norm
+        else:
+            lbl_doc = "NIT"
         lbl_ies = "Institución de educación superior" if tipo_tarjeta == "contadores" else "Tipo de registro"
 
         # 6. ALINEAR PERFECTAMENTE LA COLUMNA DERECHA (Requerimiento 3: text-anchor="end" x="458")
