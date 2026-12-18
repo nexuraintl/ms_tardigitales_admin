@@ -122,7 +122,8 @@ class TarjetasService:
                 tipo_tarjeta=tipo_tarjeta,
                 client_id=client_id,
                 tipo_destino=tipo_dest,
-                no_expd=item_jcc.get("no_expd") or item_jcc.get("NO_EXPD")
+                no_expd=item_jcc.get("no_expd") or item_jcc.get("NO_EXPD"),
+                data_jcc=item_jcc
             )
         except Exception as e_val:
             print(f"[TarjetasService] Advertencia validando existencia en consult_registry: {e_val}")
@@ -540,7 +541,8 @@ class TarjetasService:
                 tipo_tarjeta="contadores",
                 client_id=client_id,
                 tipo_destino=tipo_dest_cont,
-                no_expd=expd_cont
+                no_expd=expd_cont,
+                data_jcc=item
             )
         except PipelineException:
             raise
@@ -698,7 +700,8 @@ class TarjetasService:
                 tipo_tarjeta="sociedades",
                 client_id=client_id,
                 tipo_destino=tipo_dest_soc,
-                no_expd=expd
+                no_expd=expd,
+                data_jcc=item
             )
         except PipelineException:
             raise
