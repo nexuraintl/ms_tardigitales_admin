@@ -246,6 +246,40 @@ class CertificadoPdfService:
             ""
         ).strip().upper()
 
+        soc_tipo_entidad_raw = str(
+            detalles.get("SOC_TIPO_ENTIDAD") or
+            cert_data.get("SOC_TIPO_ENTIDAD") or
+            ""
+        ).strip().upper()
+        if soc_tipo_entidad_raw == "S":
+            soc_tipo_entidad_desc = "SOCIEDAD DE CONTADORES"
+        elif soc_tipo_entidad_raw == "J":
+            soc_tipo_entidad_desc = "PERSONA JURÍDICA"
+        else:
+            soc_tipo_entidad_desc = soc_tipo_entidad_raw
+
+        soc_num_res = str(
+            detalles.get("SOC_NUM_RES") or
+            cert_data.get("SOC_NUM_RES") or
+            ""
+        ).strip()
+
+        soc_fecha_res_raw = (
+            detalles.get("SOC_FECHA_RES") or
+            cert_data.get("SOC_FECHA_RES")
+        )
+        soc_fecha_res_date = self._parse_date_only(soc_fecha_res_raw)
+        if soc_fecha_res_date:
+            soc_fecha_res_fmt = soc_fecha_res_date.strftime("%d/%m/%Y")
+        else:
+            soc_fecha_res_fmt = str(soc_fecha_res_raw or "").strip()
+
+        historia_raw = str(cert_data.get("historia") or "").strip()
+        if historia_raw.isdigit() and int(historia_raw) > 0:
+            historia_text = f"y desde los últimos {int(historia_raw)} años"
+        else:
+            historia_text = "y desde la fecha de Inscripción"
+
         # Destinatario
         dirigido = str(cert_data.get("dirigido") or "QUIEN INTERESE").strip().upper()
 
@@ -367,32 +401,48 @@ class CertificadoPdfService:
                 f"Que el contador público <b>{nombre_titular}</b> identificado con "
                 f"{tipo_doc_desc} No {documento} de {mun} ({depto}) "
                 f"Y Tarjeta Profesional No {tarjeta} SI tiene vigente su inscripción en la "
-                f"Junta Central de Contadores y desde la fecha de Inscripción."
+                f"Junta Central de Contadores {historia_text}."
             )
         else:
-            rep_text = f" (Representante Legal: <b>{rep_legal}</b>)" if rep_legal else ""
+            rep_text = (
+                f", representada legalmente por el/la señor(a) {rep_legal},"
+                if rep_legal
+                else ","
+            )
+            tipo_entidad_text = f" como {soc_tipo_entidad_desc}" if soc_tipo_entidad_desc else ""
+            if soc_num_res and soc_fecha_res_fmt:
+                res_text = f" según consta en la Resolución No {soc_num_res} de {soc_fecha_res_fmt}"
+            elif soc_num_res:
+                res_text = f" según consta en la Resolución No {soc_num_res}"
+            elif soc_fecha_res_fmt:
+                res_text = f" según consta en la Resolución de {soc_fecha_res_fmt}"
+            else:
+                res_text = ""
+
             p1_html = (
-                f"Que la sociedad <b>{nombre_titular}</b> identificada con "
-                f"NIT No {documento} de {mun} ({depto}){rep_text} "
-                f"y Registro No {soc_codigo} SI tiene vigente su inscripción en la "
-                f"Junta Central de Contadores y desde la fecha de Inscripción."
+                f"Que <b>{nombre_titular}</b> con NIT: {documento} "
+                f"y Tarjeta de Registro No {soc_codigo}{rep_text} "
+                f"SI tiene vigente su inscripción en la Junta Central de Contadores"
+                f"{tipo_entidad_text}{res_text} {historia_text}."
             )
 
         p1 = Paragraph(p1_html, style_body)
         w1, h1 = p1.wrap(width_body, 120)
-        p1.drawOn(c, x_left, 434.37 - h1)
+        y_p1_bottom = 434.37 - h1
+        p1.drawOn(c, x_left, y_p1_bottom)
 
         # 7. Bloque de Antecedentes Disciplinarios
+        y_ant_l1 = min(375.200, y_p1_bottom - 22.0)
         if not antecedentes:
             # 3 renglones protegidos con asteriscos para evitar adiciones fraudulentas
             ast_l1 = "NO REGISTRA ANTECEDENTES DISCIPLINARIOS " + " ".join(["*"] * 30)
             ast_l2 = " ".join(["*"] * 66)
             ast_l3 = " ".join(["*"] * 66)
 
-            self._draw_justified_line(c, ast_l1, x_left, x_right, 375.200, "Helvetica-Bold", 10)
-            self._draw_justified_line(c, ast_l2, x_left, x_right, 363.950, "Helvetica-Bold", 10)
-            self._draw_justified_line(c, ast_l3, x_left, x_right, 352.700, "Helvetica-Bold", 10)
-            y_ant_bottom = 352.700
+            self._draw_justified_line(c, ast_l1, x_left, x_right, y_ant_l1, "Helvetica-Bold", 10)
+            self._draw_justified_line(c, ast_l2, x_left, x_right, y_ant_l1 - 11.25, "Helvetica-Bold", 10)
+            self._draw_justified_line(c, ast_l3, x_left, x_right, y_ant_l1 - 22.50, "Helvetica-Bold", 10)
+            y_ant_bottom = y_ant_l1 - 22.50
         else:
             # En caso de registrar sanciones disciplinarias
             mapa_sanciones = {
@@ -403,7 +453,7 @@ class CertificadoPdfService:
             }
             
             ast_header = "REGISTRA LOS SIGUIENTES ANTECEDENTES DISCIPLINARIOS: " + " ".join(["*"] * 10)
-            self._draw_justified_line(c, ast_header, x_left, x_right, 375.200, "Helvetica-Bold", 10)
+            self._draw_justified_line(c, ast_header, x_left, x_right, y_ant_l1, "Helvetica-Bold", 10)
             
             sanciones_textos = []
             for item in antecedentes:
@@ -429,7 +479,7 @@ class CertificadoPdfService:
 
             p_ant = Paragraph("<br/>".join(sanciones_textos), style_body)
             w_ant, h_ant = p_ant.wrap(width_body, 60)
-            y_ant_bottom = 365.0 - h_ant
+            y_ant_bottom = (y_ant_l1 - 10.2) - h_ant
             p_ant.drawOn(c, x_left, y_ant_bottom)
 
         # 7b. Aviso de incumplimiento de obligación anual de actualización de datos
