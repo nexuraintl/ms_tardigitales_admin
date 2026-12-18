@@ -344,6 +344,7 @@ INSERT IGNORE INTO `tn_tarjetavirtual_config_columnas_filtro_tarjetas` VALUES
 (3,'contadores','no_expd','Expediente',1,1,3,'string','2026-09-23 21:23:01'),
 (4,'contadores','tipo_asociado','Tipo',1,1,4,'string','2026-09-23 21:23:01'),
 (5,'contadores','fecha_emision','Fecha emisiÃ³n',1,1,5,'date','2026-09-23 21:23:01'),
+(36,'contadores','tipo_documento','Tipo documento',1,1,6,'string','2026-12-18 00:00:00'),
 (6,'contadores','no_documento','Documento',1,1,6,'string','2026-09-23 21:23:01'),
 (7,'contadores','correo','Correo',1,0,7,'string','2026-09-23 21:23:01'),
 (8,'contadores','universidad','Universidad',0,0,8,'string','2026-09-23 21:23:01'),

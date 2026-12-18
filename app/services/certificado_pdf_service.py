@@ -195,11 +195,13 @@ class CertificadoPdfService:
         ).strip()
 
         # Tipo de documento
-        tdoc_raw = str(detalles.get("TDOC_CODIGO") or "CC").upper()
-        if "CC" in tdoc_raw or "CEDULA" in tdoc_raw:
-            tipo_doc_desc = "CÉDULA DE CIUDADANÍA"
-        elif "CE" in tdoc_raw:
+        tdoc_raw = str(detalles.get("TDOC_CODIGO") or "CC").strip().upper()
+        if "EXTRANJER" in tdoc_raw or tdoc_raw in ("CE", "C.E."):
             tipo_doc_desc = "CÉDULA DE EXTRANJERÍA"
+        elif tdoc_raw == "PPT" or "PPT" in tdoc_raw:
+            tipo_doc_desc = "PPT"
+        elif "CC" in tdoc_raw or "CEDULA" in tdoc_raw or "CÉDULA" in tdoc_raw:
+            tipo_doc_desc = "CÉDULA DE CIUDADANÍA"
         elif "NIT" in tdoc_raw:
             tipo_doc_desc = "NIT"
         elif "PAS" in tdoc_raw:

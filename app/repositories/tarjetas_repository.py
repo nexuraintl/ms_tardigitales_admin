@@ -106,6 +106,34 @@ class TarjetasRepository:
                     except Exception as e_cfg:
                         print(f"[SchemaMigration] Advertencia al registrar columna version_firma ({tipo_t}): {e_cfg}")
 
+                # 3b. Configuración dinámica de columna 'tipo_documento' (exclusiva de contadores) y label 'Documento'
+                try:
+                    await cursor.execute(
+                        """
+                        SELECT id FROM tn_tarjetavirtual_config_columnas_filtro_tarjetas
+                        WHERE tipo_tarjeta = 'contadores' AND key_name = 'tipo_documento'
+                        LIMIT 1
+                        """
+                    )
+                    cfg_tdoc = await cursor.fetchone()
+                    if not cfg_tdoc:
+                        await cursor.execute(
+                            """
+                            INSERT INTO tn_tarjetavirtual_config_columnas_filtro_tarjetas
+                                (tipo_tarjeta, key_name, label, visible_defecto, es_filtrable, orden, tipo_dato)
+                            VALUES ('contadores', 'tipo_documento', 'Tipo documento', 1, 1, 6, 'string')
+                            """
+                        )
+                    await cursor.execute(
+                        """
+                        UPDATE tn_tarjetavirtual_config_columnas_filtro_tarjetas
+                        SET label = 'Documento'
+                        WHERE tipo_tarjeta = 'contadores' AND key_name = 'no_documento' AND label <> 'Documento'
+                        """
+                    )
+                except Exception as e_tdoc:
+                    print(f"[SchemaMigration] Advertencia al registrar columna tipo_documento (contadores): {e_tdoc}")
+
                 # 4. Tabla tn_tarjetavirtual_actualizaciones_historial
                 try:
                     await cursor.execute(
@@ -305,7 +333,9 @@ class TarjetasRepository:
                         "id": "ttc.id",
                         "no_tarjeta": "ttc.no_tarjeta",
                         "nombre_completo": "nombre_completo",
-                        "documento": "documento",
+                        "tipo_documento": "ttc.tipo_documento",
+                        "no_documento": "ttc.no_documento",
+                        "documento": "ttc.no_documento",
                         "no_expd": "ttc.no_expd",
                         "resolucion": "ttc.resolucion",
                         "acta_jcc": "ttc.acta_jcc",
@@ -402,6 +432,9 @@ class TarjetasRepository:
                         t_asoc = tipo_map.get(norm_t, raw_t)
                         conditions.append("(LOWER(ttc.tipo_asociado) = LOWER(%s) OR (%s = 'primeraVez' AND (ttc.tipo_asociado IS NULL OR ttc.tipo_asociado = '')))")
                         params.extend([t_asoc, t_asoc])
+                    if extra.get("tipo_documento"):
+                        conditions.append("UPPER(TRIM(COALESCE(ttc.tipo_documento, 'CC'))) = UPPER(TRIM(%s))")
+                        params.append(str(extra["tipo_documento"]).strip())
                     if extra.get("version_firma") is not None and str(extra.get("version_firma")).strip() != "":
                         try:
                             v_int = int(str(extra["version_firma"]).lower().replace("v", "").strip())
@@ -500,6 +533,9 @@ class TarjetasRepository:
                         t_asoc = tipo_map.get(norm_t, raw_t)
                         conditions.append("(LOWER(tts.tipo_asociado) = LOWER(%s) OR (%s = 'primeraVez' AND (tts.tipo_asociado IS NULL OR tts.tipo_asociado = '')))")
                         params.extend([t_asoc, t_asoc])
+                    if extra.get("tipo_documento"):
+                        conditions.append("UPPER(TRIM(COALESCE(ttc.tipo_documento, 'CC'))) = UPPER(TRIM(%s))")
+                        params.append(str(extra["tipo_documento"]).strip())
                     if extra.get("version_firma") is not None and str(extra.get("version_firma")).strip() != "":
                         try:
                             v_int = int(str(extra["version_firma"]).lower().replace("v", "").strip())
@@ -1168,6 +1204,16 @@ class TarjetasRepository:
                 for row in rows:
                     row["visible_defecto"] = bool(row["visible_defecto"])
                     row["es_filtrable"] = bool(row["es_filtrable"])
+                if tipo_tarjeta == "contadores" and not any(r.get("key") == "tipo_documento" for r in rows):
+                    idx_doc = next((i for i, r in enumerate(rows) if r.get("key") == "no_documento"), len(rows))
+                    rows.insert(idx_doc, {
+                        "key": "tipo_documento",
+                        "label": "Tipo documento",
+                        "visible_defecto": True,
+                        "es_filtrable": True,
+                        "orden": 6,
+                        "tipo_dato": "string"
+                    })
                 if not any(r.get("key") == "fecha_activacion" for r in rows):
                     rows.append({
                         "key": "fecha_activacion",
@@ -2289,6 +2335,7 @@ class TarjetasRepository:
                 "nombres",
                 "primer_apellido",
                 "segundo_apellido",
+                "tipo_documento",
                 "no_documento",
                 "universidad",
                 "no_expd",
@@ -2565,6 +2612,7 @@ class TarjetasRepository:
                 "nombres",
                 "primer_apellido",
                 "segundo_apellido",
+                "tipo_documento",
                 "no_documento",
                 "universidad",
                 "no_expd",
