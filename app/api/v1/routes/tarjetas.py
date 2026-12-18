@@ -54,6 +54,7 @@ async def list_tarjetas(
     estado_contador: Optional[str] = Query(None, description="Estado del contador"),
     estado_sociedad: Optional[str] = Query(None, description="Estado de la sociedad"),
     tipo_asociado: Optional[str] = Query(None, description="Tipo de trámite / asociado"),
+    tipo_documento: Optional[str] = Query(None, description="Tipo de documento (CC, CE, PPT) solo contadores"),
     version_firma: Optional[str] = Query(None, description="Versión de firma institucional"),
     auth_ctx: AuthContext = Depends(get_auth_context),
 ):
@@ -94,6 +95,7 @@ async def list_tarjetas(
         "estado_contador": estado_contador,
         "estado_sociedad": estado_sociedad,
         "tipo_asociado": tipo_asociado,
+        "tipo_documento": tipo_documento,
         "version_firma": version_firma
     }
     

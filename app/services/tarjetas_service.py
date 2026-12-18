@@ -1349,7 +1349,7 @@ class TarjetasService:
                 if clean_reg and clean_ret and clean_reg != clean_ret:
                     raise PipelineException(
                         etapa="DOCUMENTO_INCONSISTENTE_MYJCC",
-                        mensaje="La información retornada por MYJCC no corresponde a la cédula de ciudadanía del registro seleccionado.",
+                        mensaje="La información retornada por MYJCC no corresponde al número de documento del registro seleccionado.",
                         cliente_id=client_id,
                         status_code=status.HTTP_409_CONFLICT
                     )

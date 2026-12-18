@@ -1417,11 +1417,13 @@ class ConstanciaActivacionPdfService:
                 ap1 = str(datos.get("primer_apellido") or "").strip()
                 ap2 = str(datos.get("segundo_apellido") or "").strip()
                 titular_val = f"{noms} {ap1} {ap2}".strip().upper()
-            tipo_doc = str(datos.get("tipo_documento") or "CÉDULA DE CIUDADANÍA").upper()
-            if "CC" in tipo_doc:
-                tipo_doc = "Cédula de Ciudadanía"
-            elif "CE" in tipo_doc:
-                tipo_doc = "Cédula de Extranjería"
+            tipo_doc = str(datos.get("tipo_documento") or "CC").strip().upper()
+            if "EXTRANJER" in tipo_doc or tipo_doc in ("CE", "C.E."):
+                tipo_doc = "Cédula de extranjería"
+            elif tipo_doc == "PPT" or "PPT" in tipo_doc:
+                tipo_doc = "PPT"
+            elif "CC" in tipo_doc or "CEDULA" in tipo_doc or "CÉDULA" in tipo_doc:
+                tipo_doc = "Cédula de ciudadanía"
             elif "NIT" in tipo_doc:
                 tipo_doc = "NIT"
             no_doc = str(datos.get("no_documento") or "").strip()
