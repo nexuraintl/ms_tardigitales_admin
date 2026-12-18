@@ -179,10 +179,19 @@ CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_tipos_historial` (
   `tipo_asociado` VARCHAR(50) NOT NULL,
   `fecha` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `origen` VARCHAR(30) NOT NULL DEFAULT 'MYJCC',
+  `referencia_myjcc` VARCHAR(120) NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_tipo_hist_tarjeta` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`),
+  KEY `idx_tipo_hist_tarjeta` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`),
+  UNIQUE KEY `uk_tipo_hist_ref` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`, `referencia_myjcc`),
   KEY `idx_tipo_hist_fecha` (`tarjeta_id`, `tipo_tarjeta`, `fecha`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- [2026-12-17] Soporte de múltiples Duplicados (Duplicado -> Duplicado y Modificación -> Duplicado) con idempotencia por referencia_myjcc
+ALTER TABLE `tn_tarjetavirtual_tipos_historial`
+  ADD COLUMN IF NOT EXISTS `referencia_myjcc` VARCHAR(120) NULL DEFAULT NULL AFTER `origen`,
+  ADD KEY IF NOT EXISTS `idx_tipo_hist_tarjeta` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`),
+  DROP INDEX IF EXISTS `uk_tipo_hist_tarjeta`,
+  ADD UNIQUE KEY IF NOT EXISTS `uk_tipo_hist_ref` (`tarjeta_id`, `tipo_tarjeta`, `tipo_asociado`, `referencia_myjcc`);
 
 -- [2026-12-16] Tabla de auditoría de peticiones entrantes de la aplicación móvil hacia los microservicios
 CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_movil` (

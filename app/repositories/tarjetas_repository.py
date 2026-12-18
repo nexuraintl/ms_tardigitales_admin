@@ -125,7 +125,7 @@ class TarjetasRepository:
                 except Exception as e_tbl:
                     print(f"[SchemaMigration] Advertencia creando tn_tarjetavirtual_actualizaciones_historial: {e_tbl}")
 
-                # 4.1. Tabla tn_tarjetavirtual_tipos_historial (HU Primera vez -> Duplicado)
+                # 4.1. Tabla tn_tarjetavirtual_tipos_historial (HU Primera vez -> Duplicado / Modificación / múltiples Duplicados)
                 try:
                     await cursor.execute(
                         """
@@ -136,13 +136,36 @@ class TarjetasRepository:
                             tipo_asociado VARCHAR(50) NOT NULL,
                             fecha DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                             origen VARCHAR(30) NOT NULL DEFAULT 'MYJCC',
-                            UNIQUE KEY uk_tipo_hist_tarjeta (tarjeta_id, tipo_tarjeta, tipo_asociado),
+                            referencia_myjcc VARCHAR(120) NULL DEFAULT NULL,
+                            KEY idx_tipo_hist_tarjeta (tarjeta_id, tipo_tarjeta, tipo_asociado),
+                            UNIQUE KEY uk_tipo_hist_ref (tarjeta_id, tipo_tarjeta, tipo_asociado, referencia_myjcc),
                             KEY idx_tipo_hist_fecha (tarjeta_id, tipo_tarjeta, fecha)
                         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                         """
                     )
+                    # Migrar tablas existentes si todavía tienen el índice único antiguo sin referencia_myjcc
+                    await cursor.execute("SHOW COLUMNS FROM tn_tarjetavirtual_tipos_historial LIKE 'referencia_myjcc'")
+                    if not await cursor.fetchone():
+                        await cursor.execute(
+                            "ALTER TABLE tn_tarjetavirtual_tipos_historial ADD COLUMN referencia_myjcc VARCHAR(120) NULL DEFAULT NULL AFTER origen"
+                        )
+                    await cursor.execute("SHOW INDEX FROM tn_tarjetavirtual_tipos_historial WHERE Key_name = 'idx_tipo_hist_tarjeta'")
+                    if not await cursor.fetchone():
+                        await cursor.execute(
+                            "ALTER TABLE tn_tarjetavirtual_tipos_historial ADD KEY idx_tipo_hist_tarjeta (tarjeta_id, tipo_tarjeta, tipo_asociado)"
+                        )
+                    await cursor.execute("SHOW INDEX FROM tn_tarjetavirtual_tipos_historial WHERE Key_name = 'uk_tipo_hist_tarjeta'")
+                    if await cursor.fetchone():
+                        await cursor.execute(
+                            "ALTER TABLE tn_tarjetavirtual_tipos_historial DROP INDEX uk_tipo_hist_tarjeta"
+                        )
+                    await cursor.execute("SHOW INDEX FROM tn_tarjetavirtual_tipos_historial WHERE Key_name = 'uk_tipo_hist_ref'")
+                    if not await cursor.fetchone():
+                        await cursor.execute(
+                            "ALTER TABLE tn_tarjetavirtual_tipos_historial ADD UNIQUE KEY uk_tipo_hist_ref (tarjeta_id, tipo_tarjeta, tipo_asociado, referencia_myjcc)"
+                        )
                 except Exception as e_th:
-                    print(f"[SchemaMigration] Advertencia creando tn_tarjetavirtual_tipos_historial: {e_th}")
+                    print(f"[SchemaMigration] Advertencia creando/migrando tn_tarjetavirtual_tipos_historial: {e_th}")
 
                 # 4.5. Tabla tn_tarjetavirtual_plantillas_activacion y semilla inicial
                 try:
@@ -2411,6 +2434,9 @@ class TarjetasRepository:
                     hubo_cambio_publico = any(c in campos_publicos for c in campos_modificados)
 
                     if set_clauses:
+                        version_firma = int(await self._get_active_version_firma(cursor))
+                        set_clauses.append("version_firma = %s")
+                        params.append(version_firma)
                         update_sql = f"UPDATE {tabla} SET {', '.join(set_clauses)} WHERE id = %s"
                         await cursor.execute(update_sql, tuple(params + [tarjeta_id]))
 
@@ -2693,6 +2719,30 @@ class TarjetasRepository:
         }
         return labels.get(canon, str(valor or "").strip() or "Primera vez")
 
+    @staticmethod
+    def _calcular_referencia_myjcc(tipo_destino: str, data_jcc: Optional[Dict[str, Any]]) -> Optional[str]:
+        """
+        Genera una huella determinística de la solicitud devuelta por MyJCC para soportar
+        múltiples entradas del mismo tipo (ej. Duplicado -> Duplicado) conservando idempotencia
+        cuando MyJCC reenvía exactamente la misma solicitud.
+        """
+        if not isinstance(data_jcc, dict) or not data_jcc:
+            return None
+        partes = [
+            str(tipo_destino or "").strip().lower(),
+            str(data_jcc.get("fecha_radicacion") or "").strip(),
+            str(data_jcc.get("fecha_estado") or "").strip(),
+            str(data_jcc.get("resolucion") or "").strip(),
+            str(data_jcc.get("fecha_resolucion") or "").strip(),
+            str(data_jcc.get("acta_jcc") or "").strip(),
+            str(data_jcc.get("estado_solicitud") or "").strip(),
+            str(data_jcc.get("tipo_solicitud") or "").strip(),
+            str(data_jcc.get("no_tarjeta") or data_jcc.get("inscripcion") or "").strip(),
+            str(data_jcc.get("correo") or "").strip().lower(),
+        ]
+        raw_sig = "|".join(partes)
+        return hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:40]
+
     @classmethod
     def _es_transicion_tipo_permitida(cls, tipo_norm: str, tipo_actual: Any, tipo_destino: Any) -> bool:
         """
@@ -2700,22 +2750,25 @@ class TarjetasRepository:
         - Contadores:
           * primeraVez  -> duplicado
           * sustitucion -> duplicado
+          * duplicado   -> duplicado
         - Sociedades:
-          * primeraVez  -> duplicado
-          * primeraVez  -> modificacion
-          * duplicado   -> modificacion
+          * primeraVez   -> duplicado
+          * primeraVez   -> modificacion
+          * duplicado    -> duplicado
+          * duplicado    -> modificacion
+          * modificacion -> duplicado
         """
         actual = cls._normalizar_tipo_asociado_canon(tipo_actual)
         destino = cls._normalizar_tipo_asociado_canon(tipo_destino)
         if tipo_norm == "sociedades":
             if destino == "duplicado":
-                return actual == "primeraVez"
+                return actual in ("primeraVez", "duplicado", "modificacion")
             if destino == "modificacion":
                 return actual in ("primeraVez", "duplicado")
             return False
         else:
             if destino == "duplicado":
-                return actual in ("primeraVez", "sustitucion")
+                return actual in ("primeraVez", "sustitucion", "duplicado")
             return False
 
     async def filter_by_expediente(
@@ -2774,14 +2827,15 @@ class TarjetasRepository:
         tipo_tarjeta: str = "contadores",
         client_id: Optional[int] = None,
         tipo_destino: str = "duplicado",
-        no_expd: Optional[Any] = None
+        no_expd: Optional[Any] = None,
+        data_jcc: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Verifica sin bloquear la fila si el titular existe en BD (por no_expd en
         duplicado/modificacion/sustitucion) y evalúa si cumple las condiciones de la HU
         para transicionar al tipo destino con estado='Activa':
-        - Contadores: primeraVez -> duplicado | sustitucion -> duplicado
-        - Sociedades: primeraVez -> duplicado | primeraVez -> modificacion | duplicado -> modificacion
+        - Contadores: primeraVez -> duplicado | sustitucion -> duplicado | duplicado -> duplicado
+        - Sociedades: primeraVez -> duplicado | primeraVez -> modificacion | duplicado -> duplicado | duplicado -> modificacion | modificacion -> duplicado
         """
         tipo_norm = "sociedades" if (tipo_tarjeta and "sociedad" in str(tipo_tarjeta).lower()) else "contadores"
         tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
@@ -2860,11 +2914,28 @@ class TarjetasRepository:
                 tipo_actual_canon = self._normalizar_tipo_asociado_canon(row.get("tipo_asociado"))
                 tipo_actual_label = self._label_tipo_asociado(tipo_actual_canon)
                 estado_actual = str(row.get("estado") or "").strip().lower()
-                ya_tiene_destino = (tipo_actual_canon == destino_canon)
                 transicion_ok = self._es_transicion_tipo_permitida(tipo_norm, tipo_actual_canon, destino_canon)
-                elegible = transicion_ok and estado_actual == "activa"
+                es_mismo_tipo_bloqueado = (tipo_actual_canon == destino_canon) and (not transicion_ok)
 
-                if ya_tiene_destino:
+                # Para Duplicado -> Duplicado: verificar idempotencia por referencia_myjcc
+                ya_aplicado_misma_ref = False
+                if tipo_actual_canon == destino_canon and transicion_ok:
+                    ref_myjcc = self._calcular_referencia_myjcc(destino_canon, data_jcc)
+                    if ref_myjcc:
+                        await cursor.execute(
+                            """
+                            SELECT 1 FROM tn_tarjetavirtual_tipos_historial
+                            WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND tipo_asociado = %s AND referencia_myjcc = %s
+                            LIMIT 1
+                            """,
+                            (row["id"], tipo_norm, destino_canon, ref_myjcc)
+                        )
+                        if await cursor.fetchone():
+                            ya_aplicado_misma_ref = True
+
+                elegible = transicion_ok and (not ya_aplicado_misma_ref) and estado_actual == "activa"
+
+                if es_mismo_tipo_bloqueado or ya_aplicado_misma_ref:
                     motivo = "mismo_tipo"
                 elif elegible:
                     motivo = "elegible"
@@ -2882,10 +2953,10 @@ class TarjetasRepository:
                     "tipo_destino": destino_canon,
                     "tipo_destino_label": destino_label,
                     "estado_actual": row.get("estado"),
-                    "mismo_tipo": ya_tiene_destino,
+                    "mismo_tipo": es_mismo_tipo_bloqueado or ya_aplicado_misma_ref,
                     "elegible": elegible,
-                    "ya_es_duplicado": ya_tiene_destino,
-                    "ya_tiene_tipo_destino": ya_tiene_destino,
+                    "ya_es_duplicado": ya_aplicado_misma_ref or es_mismo_tipo_bloqueado,
+                    "ya_tiene_tipo_destino": ya_aplicado_misma_ref or es_mismo_tipo_bloqueado,
                     "motivo": motivo,
                 }
         finally:
@@ -2989,8 +3060,10 @@ class TarjetasRepository:
                     tarjeta_id = actual["id"]
                     tipo_actual_canon = self._normalizar_tipo_asociado_canon(actual.get("tipo_asociado"))
                     estado_actual = str(actual.get("estado") or "").strip().lower()
+                    transicion_ok = self._es_transicion_tipo_permitida(tipo_norm, tipo_actual_canon, destino_canon)
+                    ref_myjcc = self._calcular_referencia_myjcc(destino_canon, data_jcc)
 
-                    if tipo_actual_canon == destino_canon:
+                    if tipo_actual_canon == destino_canon and not transicion_ok:
                         await cursor.execute("ROLLBACK")
                         return {
                             "encontrada": True,
@@ -3004,7 +3077,31 @@ class TarjetasRepository:
                             "motivo": f"ya_es_{destino_canon.lower()}"
                         }
 
-                    if not self._es_transicion_tipo_permitida(tipo_norm, tipo_actual_canon, destino_canon) or estado_actual != "activa":
+                    # Idempotencia para Duplicado -> Duplicado: si esta misma solicitud ya fue aplicada, conservar fechas
+                    if tipo_actual_canon == destino_canon and transicion_ok and ref_myjcc:
+                        await cursor.execute(
+                            """
+                            SELECT 1 FROM tn_tarjetavirtual_tipos_historial
+                            WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND tipo_asociado = %s AND referencia_myjcc = %s
+                            LIMIT 1
+                            """,
+                            (tarjeta_id, tipo_norm, destino_canon, ref_myjcc)
+                        )
+                        if await cursor.fetchone():
+                            await cursor.execute("ROLLBACK")
+                            return {
+                                "encontrada": True,
+                                "tarjeta_id": tarjeta_id,
+                                "actualizado": False,
+                                "ya_es_duplicado": True,
+                                "ya_tiene_tipo_destino": True,
+                                "estado_actual": actual.get("estado"),
+                                "tipo_actual": actual.get("tipo_asociado"),
+                                "tipo_destino": destino_canon,
+                                "motivo": f"ya_es_{destino_canon.lower()}"
+                            }
+
+                    if not transicion_ok or estado_actual != "activa":
                         await cursor.execute("ROLLBACK")
                         return {
                             "encontrada": True,
@@ -3055,24 +3152,34 @@ class TarjetasRepository:
                     else:
                         fecha_origen_sql = fecha_sql
 
-                    # Conservar entrada del tipo anterior (sin sobrescribir si ya existía su fecha real)
+                    # Conservar entrada del tipo anterior solo si aún no existe ninguna fila de ese tipo
+                    tipo_prev_reg = tipo_actual_canon or "primeraVez"
                     await cursor.execute(
                         """
-                        INSERT IGNORE INTO tn_tarjetavirtual_tipos_historial
-                            (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen)
-                        VALUES (%s, %s, %s, %s, 'EMISION')
+                        SELECT 1 FROM tn_tarjetavirtual_tipos_historial
+                        WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND tipo_asociado = %s
+                        LIMIT 1
                         """,
-                        (tarjeta_id, tipo_norm, tipo_actual_canon or "primeraVez", fecha_origen_sql)
+                        (tarjeta_id, tipo_norm, tipo_prev_reg)
                     )
+                    if not await cursor.fetchone():
+                        await cursor.execute(
+                            """
+                            INSERT IGNORE INTO tn_tarjetavirtual_tipos_historial
+                                (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen, referencia_myjcc)
+                            VALUES (%s, %s, %s, %s, 'EMISION', 'ORIGEN')
+                            """,
+                            (tarjeta_id, tipo_norm, tipo_prev_reg, fecha_origen_sql)
+                        )
 
-                    # Registrar entrada del nuevo tipo destino con la fecha en que se obtuvo desde MyJCC (idempotente)
+                    # Registrar entrada del nuevo tipo destino con su fecha y referencia_myjcc (soporta múltiples Duplicados)
                     await cursor.execute(
                         """
                         INSERT IGNORE INTO tn_tarjetavirtual_tipos_historial
-                            (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen)
-                        VALUES (%s, %s, %s, %s, %s)
+                            (tarjeta_id, tipo_tarjeta, tipo_asociado, fecha, origen, referencia_myjcc)
+                        VALUES (%s, %s, %s, %s, %s, %s)
                         """,
-                        (tarjeta_id, tipo_norm, destino_canon, fecha_sql, origen_norm)
+                        (tarjeta_id, tipo_norm, destino_canon, fecha_sql, origen_norm, ref_myjcc)
                     )
 
                     await cursor.execute("COMMIT")
