@@ -48,7 +48,8 @@ class EmisionEngineService:
             tipo_tarjeta=tipo_norm,
             client_id=client_id,
             tipo_destino=destino_canon,
-            no_expd=expd_val
+            no_expd=expd_val,
+            data_jcc=item_jcc
         )
         if not elegibilidad.get("encontrada"):
             return {"actualizado": False, "encontrada": False, "motivo": "no_existe"}
