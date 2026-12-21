@@ -11,7 +11,19 @@ from app.services.scheduler_service import scheduler_service
 from app.services.queue_worker_service import queue_worker
 from app.config.queue_config import queue_config
 from app.constants import DEFAULT_CLIENT_ID
-from app.core.permissions import get_auth_context
+from app.core.db_config import (
+    DEV_EMAILS_CONFIG_VAR,
+    list_system_config_vars,
+    upsert_system_config_var,
+)
+from app.core.permissions import (
+    AuthContext,
+    check_dev_user,
+    ensure_dev_user,
+    get_auth_context,
+    invalidate_auth_context_cache,
+    require_dev_user,
+)
 
 router = APIRouter(
     prefix="/colas",
@@ -31,7 +43,7 @@ repo = TarjetasRepository()
 # -----------------------------------------------------------------------------
 # 1. Monitoreo y Métricas Globales de Colas
 # -----------------------------------------------------------------------------
-@router.get("/metricas")
+@router.get("/metricas", dependencies=[Depends(require_dev_user)])
 async def get_metricas_colas(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
 ):
@@ -93,7 +105,7 @@ async def get_metricas_colas(
 # -----------------------------------------------------------------------------
 # 2. Listado Paginado de Lotes de Emisión
 # -----------------------------------------------------------------------------
-@router.get("/lotes")
+@router.get("/lotes", dependencies=[Depends(require_dev_user)])
 async def get_lotes(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
     page: Optional[int] = Query(None, description="Número de página"),
@@ -130,7 +142,7 @@ async def get_lotes(
 # -----------------------------------------------------------------------------
 # 3. Detalle de Ítems de un Lote Específico
 # -----------------------------------------------------------------------------
-@router.get("/lote/{lote_id}")
+@router.get("/lote/{lote_id}", dependencies=[Depends(require_dev_user)])
 async def get_lote_detalle(
     lote_id: int = Path(..., description="ID del lote a inspeccionar"),
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
@@ -160,12 +172,39 @@ async def get_lote_detalle(
 # -----------------------------------------------------------------------------
 @router.get("/configuracion")
 async def get_configuracion(
-    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    scope: Optional[str] = Query(None, description="Ámbito opcional: colas (default), dev_access, system_config"),
+    auth_ctx: AuthContext = Depends(get_auth_context),
 ):
     """
-    Retorna la configuración activa en base de datos para el worker y la tarea periódica.
+    Retorna la configuración activa en base de datos para colas o, según `scope`:
+    - `dev_access`: verifica si el usuario autenticado está en `CORREOS_DESARROLLO` (no expone la lista).
+    - `system_config`: lista las variables de `tn_tarjetavirtual_config` (solo equipo de desarrollo).
     """
     cid = client_id or DEFAULT_CLIENT_ID
+    normalized_scope = (scope or "").strip().lower()
+
+    if normalized_scope == "dev_access":
+        is_dev = await check_dev_user(auth_ctx, client_id=cid)
+        return {
+            "status": "success",
+            "data": {
+                "is_dev": is_dev,
+            },
+        }
+
+    await ensure_dev_user(auth_ctx, client_id=cid)
+
+    if normalized_scope == "system_config":
+        items = await list_system_config_vars(client_id=cid)
+        return {
+            "status": "success",
+            "data": {
+                "items": items,
+                "dev_emails_var": DEV_EMAILS_CONFIG_VAR,
+            },
+        }
+
     config_db = await repo.get_queue_config(cid)
     if not config_db:
         # Fallback a los valores predeterminados de queue_config
@@ -177,13 +216,42 @@ async def get_configuracion(
 
 @router.put("/configuracion")
 async def update_configuracion(
-    config_data: Dict[str, Any] = Body(..., description="Nuevos parámetros de colas y worker"),
-    client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
+    config_data: Dict[str, Any] = Body(..., description="Nuevos parámetros de colas o variable de configuración"),
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    scope: Optional[str] = Query(None, description="Ámbito opcional: colas (default) o system_config"),
+    auth_ctx: AuthContext = Depends(get_auth_context),
 ):
     """
-    Actualiza dinámicamente en MySQL los parámetros de colas, tandas, tiempos y Circuit Breaker.
+    Actualiza parámetros de colas o, cuando `scope=system_config`, crea/actualiza
+    variables en `tn_tarjetavirtual_config` (restringido a `CORREOS_DESARROLLO`).
     """
     cid = client_id or DEFAULT_CLIENT_ID
+    await ensure_dev_user(auth_ctx, client_id=cid)
+
+    normalized_scope = (scope or "").strip().lower()
+    if normalized_scope == "system_config":
+        try:
+            saved = await upsert_system_config_var(
+                variable=str(config_data.get("variable") or ""),
+                valor=config_data.get("valor"),
+                activo=bool(config_data.get("activo", True)),
+                encrypt=bool(config_data.get("encrypt", False)),
+                keep_existing_secret=bool(config_data.get("keep_existing_secret", False)),
+                client_id=cid,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+        var_upper = saved["variable"].upper()
+        if var_upper == "DOMINIO" or var_upper.startswith("AUTH_"):
+            invalidate_auth_context_cache()
+
+        return {
+            "status": "success",
+            "message": f"Variable '{saved['variable']}' actualizada exitosamente.",
+            "data": saved,
+        }
+
     nueva_config = await repo.save_queue_config(cid, config_data)
     queue_config.load_from_db(nueva_config)
 
@@ -193,7 +261,7 @@ async def update_configuracion(
         "data": nueva_config
     }
 
-@router.post("/reiniciar-worker")
+@router.post("/reiniciar-worker", dependencies=[Depends(require_dev_user)])
 async def reiniciar_worker_en_caliente(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
 ):
@@ -227,7 +295,7 @@ logger = logging.getLogger("colas_routes")
 # -----------------------------------------------------------------------------
 # 5. Disparador Manual de la Tarea Automática Recurrente (HU-JCC-005)
 # -----------------------------------------------------------------------------
-@router.post("/ejecutar-tarea")
+@router.post("/ejecutar-tarea", dependencies=[Depends(require_dev_user)])
 async def ejecutar_tarea_manual(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente")
 ):
@@ -284,7 +352,7 @@ async def ejecutar_tarea_manual(
 # -----------------------------------------------------------------------------
 # 6. Historial de Disparos de Sincronización (Auditoría Persistente en BD)
 # -----------------------------------------------------------------------------
-@router.get("/sincronizacion/historial")
+@router.get("/sincronizacion/historial", dependencies=[Depends(require_dev_user)])
 async def get_sincronizacion_historial(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
     limit: int = Query(15, ge=1, le=100, description="Límite de registros a retornar")
@@ -304,7 +372,7 @@ async def get_sincronizacion_historial(
 # -----------------------------------------------------------------------------
 # 7. Disparador Manual de Sincronización Automática de Estados (HU-JCC-015)
 # -----------------------------------------------------------------------------
-@router.post("/sincronizar-estados")
+@router.post("/sincronizar-estados", dependencies=[Depends(require_dev_user)])
 async def sincronizar_estados_manual(
     client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
     chunk_size: int = Query(100, ge=1, le=500, description="Cantidad de documentos por bloque a consultar en /consultas/")
