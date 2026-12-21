@@ -14,7 +14,7 @@ class TarjetaBase(BaseModel):
     fecha: str = Field(..., example="2026-05-18", description="Fecha de emisión (formato YYYY-MM-DD)")
 
 class TarjetaCreate(TarjetaBase):
-    client_id: int = Field(..., example=20001, description="ID de la entidad cliente")
+    client_id: int = Field(..., description="ID de la entidad cliente")
 
 class TarjetaResponse(TarjetaBase):
     id: int = Field(..., example=1, description="Identificador único del registro")
@@ -44,7 +44,7 @@ class HistorialTarjetaResponse(BaseModel):
     lecturas: List[LecturaHistorialItem]
 
 class ValidadorConfigSave(BaseModel):
-    client_id: int = Field(..., example=20001)
+    client_id: int = Field(...)
     val_foto: int = Field(1, example=1)
     val_nombres: int = Field(1, example=1)
     val_matricula: int = Field(1, example=1)

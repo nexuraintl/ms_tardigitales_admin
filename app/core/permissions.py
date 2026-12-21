@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple, Literal
 import httpx
 from fastapi import Depends, Request, status
 
-from app.constants import APP_ENV, AUTH_CLIENT_ID
+from app.constants import APP_ENV, DEFAULT_CLIENT_ID
 from app.core.db_config import get_auth_config, get_dominio
 from app.core.exceptions import PipelineException
 
@@ -256,13 +256,25 @@ async def get_auth_context(request: Request) -> AuthContext:
     if auth_header:
         headers["Authorization"] = auth_header
 
+    req_cid_raw = request.query_params.get("client_id")
+    resolved_client_id: Optional[int] = None
+    if req_cid_raw:
+        try:
+            parsed_cid = int(req_cid_raw)
+            if parsed_cid > 0:
+                resolved_client_id = parsed_cid
+        except (TypeError, ValueError):
+            pass
+    if not resolved_client_id:
+        resolved_client_id = DEFAULT_CLIENT_ID
+
     local_auth_base = (
         os.getenv("AUTH_CORE_BASE_URL", "").strip().rstrip("/")
         if APP_ENV in ("local", "development")
         else ""
     )
-    auth_core_base_url = local_auth_base or await get_dominio()
-    auth_cfg = await get_auth_config()
+    auth_core_base_url = local_auth_base or await get_dominio(client_id=resolved_client_id)
+    auth_cfg = await get_auth_config(client_id=resolved_client_id)
     auth_module_name = auth_cfg["module_name"]
     auth_cache_ttl = auth_cfg["cache_ttl_seconds"]
     session_url = f"{auth_core_base_url}/apig/core/auth/session"
@@ -302,11 +314,25 @@ async def get_auth_context(request: Request) -> AuthContext:
                         status_code=status.HTTP_403_FORBIDDEN,
                     )
 
+            session_client = (session_data.get("user") or {}).get("cliente")
+            auth_cid = resolved_client_id
+            if not auth_cid and session_client:
+                try:
+                    auth_cid = int(session_client)
+                except (TypeError, ValueError):
+                    auth_cid = None
+            if not auth_cid:
+                raise PipelineException(
+                    etapa="TENANT_CLIENT_ID_REQUERIDO",
+                    mensaje="No se pudo determinar el client_id para consultar permisos en Core Auth.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+
             perms_url = f"{auth_core_base_url}/apig/core/auth/permissions"
             perms_resp = await client.get(
                 perms_url,
                 params={
-                    "client_id": AUTH_CLIENT_ID,
+                    "client_id": int(auth_cid),
                     "uid": int(uid),
                     "modulo": auth_module_name,
                 },

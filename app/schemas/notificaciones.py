@@ -2,7 +2,7 @@ from pydantic import BaseModel, Field
 from typing import Optional
 
 class NotificationCreate(BaseModel):
-    client_id: int = Field(..., example=20001, description="ID de la entidad cliente")
+    client_id: int = Field(..., description="ID de la entidad cliente")
     titulo: str = Field(..., example="Mantenimiento de plataforma", description="Título de la notificación")
     canal: str = Field(..., example="Push", description="Canal: 'Push', 'Alerta estándar' o 'Notificación interna'")
     audiencia: str = Field(..., example="Todos", description="Audiencia objetivo: 'Todos', 'Contadores' o 'Sociedades'")
