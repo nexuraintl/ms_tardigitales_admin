@@ -1,6 +1,7 @@
 import base64
 import json
 from typing import List, Dict, Any, Optional
+from app.constants import DEFAULT_CLIENT_ID
 from app.core.database import get_client_connection
 
 
@@ -187,7 +188,7 @@ class CertificadosRepository:
                     updated_at = NOW()
                 """
                 params = (
-                    client_id or 20001,
+                    client_id or DEFAULT_CLIENT_ID,
                     data["n_certificado"],
                     data["tipo"],
                     data["documento"],

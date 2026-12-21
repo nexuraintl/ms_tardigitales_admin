@@ -128,6 +128,9 @@ async def startup_event():
     # (Cloud Scheduler -> /tardigitales/admin/colas/cron y endpoints *-cron) para compatibilidad total con Cloud Run.
     try:
         cid = DEFAULT_CLIENT_ID
+        if not cid:
+            print("[Config] DB_GESTION_CLIENT_ID no definido en startup; la configuración se cargará bajo demanda por client_id.")
+            return
         loaded_vars = await preload_config_cache(cid)
         print(f"[Config] {loaded_vars} variables cargadas desde MySQL (tn_tarjetavirtual_config) para cliente {cid}.")
         repo = TarjetasRepository()

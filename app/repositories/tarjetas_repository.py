@@ -1265,7 +1265,7 @@ class TarjetasRepository:
             conn.close()
 
     async def create_branding_credentials(self, branding_credencials_data: Dict[str, Any], client_id: Optional[int] = None) -> int:
-        cid = client_id or branding_credencials_data.get("idCliente", 20001)
+        cid = client_id or branding_credencials_data.get("idCliente") or DEFAULT_CLIENT_ID
         tipo_id = int(branding_credencials_data.get("tipo_id", 1))
         conn = await get_client_connection(cid)
         cursor = None
@@ -1659,7 +1659,7 @@ class TarjetasRepository:
         return 1
 
     async def create_institucional_version(self, data: Dict[str, Any], client_id: Optional[int] = None) -> int:
-        cid = client_id or data.get("client_id", 20001)
+        cid = client_id or data.get("client_id") or DEFAULT_CLIENT_ID
         conn = await get_client_connection(cid)
         cursor = None
         try:
@@ -3538,7 +3538,7 @@ class TarjetasRepository:
                     """
                     CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_movil` (
                       `id` int(11) NOT NULL AUTO_INCREMENT,
-                      `client_id` int(11) NOT NULL DEFAULT 20001,
+                      `client_id` int(11) NOT NULL,
                       `fecha_creacion` timestamp NULL DEFAULT current_timestamp(),
                       `servicio` varchar(120) NOT NULL,
                       `endpoint` varchar(255) NOT NULL,
@@ -4318,7 +4318,7 @@ class TarjetasRepository:
                             VALUES
                                 (%s, %s, %s, %s, %s, %s, %s, %s, 'activo', NOW(), NOW())
                             """,
-                            (client_id or 20001, tarjeta_id, tipo_tarjeta, fcm_token, device_id, device_os, device_modelo, app_version)
+                            (client_id or DEFAULT_CLIENT_ID, tarjeta_id, tipo_tarjeta, fcm_token, device_id, device_os, device_modelo, app_version)
                         )
 
                 await conn.commit()

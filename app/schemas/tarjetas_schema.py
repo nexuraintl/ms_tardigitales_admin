@@ -181,7 +181,7 @@ class EmisionMasivaRequestSchema(BaseModel):
 
 class ActivacionMovilRequestSchema(BaseModel):
     token: str = Field(..., description="Token o hash SHA-256 de la credencial digital (escaneado del código QR)")
-    client_id: Optional[int] = Field(20001, description="ID de la entidad cliente (default 20001)")
+    client_id: Optional[int] = Field(None, description="ID de la entidad cliente")
     fcm_token: Optional[str] = Field(None, description="Registration token de Firebase Cloud Messaging del dispositivo para notificaciones push")
     device_id: Optional[str] = Field(None, description="Identificador único del dispositivo físico (UUID, Android ID, IDFV)")
     device_os: Optional[str] = Field(None, description="Plataforma del dispositivo: 'android' o 'ios'")
