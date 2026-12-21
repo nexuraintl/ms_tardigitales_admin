@@ -37,7 +37,10 @@ async def preload_config_cache(client_id: Optional[int] = None) -> int:
     Precarga en memoria todas las variables activas de `tn_tarjetavirtual_config`
     en una sola consulta SQL (usado al iniciar la aplicación).
     """
-    cid = int(client_id or DEFAULT_CLIENT_ID)
+    cid_raw = client_id or DEFAULT_CLIENT_ID
+    if not cid_raw:
+        return 0
+    cid = int(cid_raw)
     now = time.monotonic()
     loaded = 0
     conn = None
@@ -80,10 +83,12 @@ def get_cached_config_var(
     """
     Lectura síncrona desde la caché en memoria (para flujos síncronos como generación de PDF).
     """
-    cid = int(client_id or DEFAULT_CLIENT_ID)
-    entry = _cache.get((cid, variable))
-    if entry and entry[1] is not None:
-        return entry[1]
+    cid_raw = client_id or DEFAULT_CLIENT_ID
+    if cid_raw:
+        cid = int(cid_raw)
+        entry = _cache.get((cid, variable))
+        if entry and entry[1] is not None:
+            return entry[1]
     env_val = os.getenv(variable)
     if env_val is not None and env_val.strip() != "":
         return env_val.strip()
@@ -100,7 +105,13 @@ async def get_config_var(
     Obtiene una variable de configuración desde `tn_tarjetavirtual_config` (por client_id y variable).
     Si no existe en BD o falla la consulta, hace fallback a variable de entorno (`os.getenv`) y luego a `default`.
     """
-    cid = int(client_id or DEFAULT_CLIENT_ID)
+    cid_raw = client_id or DEFAULT_CLIENT_ID
+    if not cid_raw:
+        env_val = os.getenv(variable)
+        if env_val is not None and env_val.strip() != "":
+            return env_val.strip()
+        return default
+    cid = int(cid_raw)
     key = (cid, variable)
     now = time.monotonic()
 
@@ -153,7 +164,10 @@ async def get_config_secret(
     Obtiene un secreto desde `tn_tarjetavirtual_config` (descifrado automáticamente si usa `enc:v2:`).
     NO hace fallback a variables de entorno (`.env`) para evitar secretos expuestos fuera de BD.
     """
-    cid = int(client_id or DEFAULT_CLIENT_ID)
+    cid_raw = client_id or DEFAULT_CLIENT_ID
+    if not cid_raw:
+        return None
+    cid = int(cid_raw)
     key = (cid, variable)
     now = time.monotonic()
 

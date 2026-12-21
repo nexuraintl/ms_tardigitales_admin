@@ -3,6 +3,7 @@ import base64
 from typing import List, Dict, Any, Optional, Tuple
 from fastapi import HTTPException, UploadFile, status
 from datetime import datetime
+from app.constants import DEFAULT_CLIENT_ID
 from app.repositories.tarjetas_repository import TarjetasRepository
 from app.schemas.tarjetas_schema import (
     ActivacionMovilRequestSchema,
@@ -457,7 +458,7 @@ class TarjetasService:
             raise PipelineException(
                 etapa="CONSTANCIA_ACTIVACION",
                 mensaje="No se encontró la tarjeta consultada.",
-                cliente_id=client_id or 20001,
+                cliente_id=client_id or DEFAULT_CLIENT_ID,
                 status_code=status.HTTP_404_NOT_FOUND
             )
 
@@ -466,7 +467,7 @@ class TarjetasService:
             raise PipelineException(
                 etapa="CONSTANCIA_ACTIVACION",
                 mensaje=f"La tarjeta se encuentra en estado '{estado_actual}'. La constancia de activación solo está disponible para tarjetas en estado Activa.",
-                cliente_id=client_id or 20001,
+                cliente_id=client_id or DEFAULT_CLIENT_ID,
                 status_code=status.HTTP_409_CONFLICT
             )
 
@@ -894,7 +895,7 @@ class TarjetasService:
 
     async def create_or_update_branding_credentials(self, data: BrandingCredentialsCreateSchema, client_id: Optional[int] = None,) -> Dict[str, Any]:
         try:
-            cid = client_id or data.idCliente or 20001
+            cid = client_id or data.idCliente or DEFAULT_CLIENT_ID
             existing = await self.repository.get_by_cliente_and_tipo(
                 cid, data.tipo_id, client_id=cid
             )
@@ -1651,7 +1652,7 @@ class TarjetasService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
     async def activar_tarjeta_movil(self, payload: ActivacionMovilRequestSchema) -> Dict[str, Any]:
-        client_id = payload.client_id or 20001
+        client_id = payload.client_id or DEFAULT_CLIENT_ID
         # 1. Obtener tarjeta por hash privado de activación
         tarjeta = await self.repository.get_by_hash(payload.token, client_id=client_id)
         if not tarjeta:

@@ -1,5 +1,6 @@
 import os
 from enum import StrEnum
+from typing import Optional
 
 
 class TipoTarjeta(StrEnum):
@@ -10,13 +11,24 @@ class TipoTarjeta(StrEnum):
 DEFAULT_PAGE_SIZE = 10
 MAX_PAGE_SIZE = 100
 
+
+def _load_env_client_id() -> Optional[int]:
+    raw = (os.getenv("DB_GESTION_CLIENT_ID") or os.getenv("CLIENT_ID") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
 # =============================================================================
-# IDENTIFICADORES DE ENTIDAD (BOOTSTRAP DE CONEXIÓN Y CORE AUTH)
-# - DEFAULT_CLIENT_ID (20001): BD de negocio (tablas tn_tarjetavirtual_*).
-# - AUTH_CLIENT_ID (20060): ID de cliente para permisos en Core Auth (en el futuro se unificará con DEFAULT_CLIENT_ID).
+# IDENTIFICADOR DE ENTIDAD (INYECTADO POR VARIABLE DE ENTORNO — SIN QUEMAR)
+# Lee DB_GESTION_CLIENT_ID (o CLIENT_ID) desde el entorno del servicio (Cloud Run / Docker).
+# Negocio y Core Auth utilizan el mismo client_id unificado.
 # =============================================================================
-DEFAULT_CLIENT_ID: int = 20001
-AUTH_CLIENT_ID: int = 20060
+DEFAULT_CLIENT_ID: Optional[int] = _load_env_client_id()
 
 # =============================================================================
 # ENTORNO DE EJECUCIÓN (local | development | preproduccion | production)
