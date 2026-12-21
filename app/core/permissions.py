@@ -7,7 +7,7 @@ import httpx
 from fastapi import Depends, Request, status
 
 from app.constants import APP_ENV, DEFAULT_CLIENT_ID
-from app.core.db_config import get_auth_config, get_dominio
+from app.core.db_config import get_auth_config, get_dominio, is_dev_email
 from app.core.exceptions import PipelineException
 
 
@@ -268,12 +268,8 @@ async def get_auth_context(request: Request) -> AuthContext:
     if not resolved_client_id:
         resolved_client_id = DEFAULT_CLIENT_ID
 
-    local_auth_base = (
-        os.getenv("AUTH_CORE_BASE_URL", "").strip().rstrip("/")
-        if APP_ENV in ("local", "development")
-        else ""
-    )
-    auth_core_base_url = local_auth_base or await get_dominio(client_id=resolved_client_id)
+    env_auth_base = os.getenv("AUTH_CORE_BASE_URL", "").strip().rstrip("/")
+    auth_core_base_url = env_auth_base or await get_dominio(client_id=resolved_client_id)
     auth_cfg = await get_auth_config(client_id=resolved_client_id)
     auth_module_name = auth_cfg["module_name"]
     auth_cache_ttl = auth_cfg["cache_ttl_seconds"]
@@ -366,6 +362,52 @@ async def get_auth_context(request: Request) -> AuthContext:
             detalle_tecnico=str(exc),
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+
+
+def invalidate_auth_context_cache() -> None:
+    """Limpia la caché en memoria de sesiones/permisos (ej. tras actualizar DOMINIO o AUTH_*)."""
+    _AUTH_CONTEXT_CACHE.clear()
+
+
+def _resolve_request_client_id(request: Optional[Request], explicit_client_id: Optional[int] = None) -> int:
+    if explicit_client_id and int(explicit_client_id) > 0:
+        return int(explicit_client_id)
+    if request is not None:
+        raw = request.query_params.get("client_id")
+        if raw:
+            try:
+                parsed = int(raw)
+                if parsed > 0:
+                    return parsed
+            except (TypeError, ValueError):
+                pass
+    return int(DEFAULT_CLIENT_ID)
+
+
+async def check_dev_user(auth_ctx: AuthContext, client_id: Optional[int] = None) -> bool:
+    """Retorna True si el correo de la sesión está listado en `CORREOS_DESARROLLO` en BD."""
+    email = (auth_ctx.user or {}).get("email")
+    return await is_dev_email(email, client_id=client_id)
+
+
+async def ensure_dev_user(auth_ctx: AuthContext, client_id: Optional[int] = None) -> None:
+    """Exige que el usuario autenticado pertenezca a `CORREOS_DESARROLLO` en BD."""
+    if not await check_dev_user(auth_ctx, client_id=client_id):
+        raise PipelineException(
+            etapa="PERMISO_DENEGADO",
+            mensaje="Acceso restringido exclusivamente al equipo de desarrollo autorizado.",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+
+
+async def require_dev_user(
+    request: Request,
+    auth_ctx: AuthContext = Depends(get_auth_context),
+) -> AuthContext:
+    """Dependencia FastAPI que restringe endpoints exclusivos de desarrollo vía `CORREOS_DESARROLLO`."""
+    cid = _resolve_request_client_id(request)
+    await ensure_dev_user(auth_ctx, client_id=cid)
+    return auth_ctx
 
 
 def require_permission(

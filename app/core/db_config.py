@@ -1,12 +1,13 @@
 import json
 import logging
 import os
+import re
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from app.constants import APP_ENV, DEFAULT_CLIENT_ID
-from app.core.crypto import decrypt_config_value
+from app.core.crypto import decrypt_config_value, encrypt_config_value, is_encrypted_config_value
 from app.core.database import get_client_connection
 
 logger = logging.getLogger("db_config")
@@ -16,11 +17,20 @@ _cache: Dict[Tuple[int, str], Tuple[float, Optional[str]]] = {}
 
 _DEFAULT_LOCAL_DOMINIO = "https://local-jcc.nexura.com.co"
 _DEFAULT_REMOTE_DOMINIO = "https://preproduccion9-jcc.nexura.com.co"
+_DEFAULT_PROD_DOMINIO = "https://jccdigital.jcc.gov.co"
 _DEFAULT_OFFICIAL_JCC_API_URL = "https://apitarjetas.jcc.gov.co"
+
+DEV_EMAILS_CONFIG_VAR = "CORREOS_DESARROLLO"
+_EMAIL_RE = re.compile(r"^[^@\s;]+@[^@\s;]+\.[^@\s;]+$")
+_VAR_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,100}$")
 
 
 def _default_dominio() -> str:
-    return _DEFAULT_LOCAL_DOMINIO if APP_ENV == "local" else _DEFAULT_REMOTE_DOMINIO
+    if APP_ENV == "local":
+        return _DEFAULT_LOCAL_DOMINIO
+    if APP_ENV in ("production", "prod"):
+        return _DEFAULT_PROD_DOMINIO
+    return _DEFAULT_REMOTE_DOMINIO
 
 
 def _normalize_base_url(raw: Optional[str], fallback: str) -> str:
@@ -405,3 +415,218 @@ def clear_config_cache(variable: Optional[str] = None) -> None:
     for k in list(_cache.keys()):
         if k[1] == variable:
             _cache.pop(k, None)
+
+
+def parse_dev_emails(raw_value: Optional[str]) -> List[str]:
+    """Normaliza una lista de correos separados por `;` en minúsculas sin duplicados."""
+    if not raw_value:
+        return []
+    seen: Set[str] = set()
+    result: List[str] = []
+    for part in str(raw_value).split(";"):
+        email = part.strip().lower()
+        if email and email not in seen:
+            seen.add(email)
+            result.append(email)
+    return result
+
+
+async def get_dev_emails(
+    client_id: Optional[int] = None,
+    use_cache: bool = True,
+) -> Set[str]:
+    """
+    Obtiene estrictamente desde `tn_tarjetavirtual_config` (`CORREOS_DESARROLLO`, `activo = 1`)
+    el conjunto de correos autorizados para paneles de desarrollo.
+    Sin fallback en código ni variables de entorno: si no existe en BD, retorna conjunto vacío.
+    """
+    cid_raw = client_id or DEFAULT_CLIENT_ID
+    if not cid_raw:
+        return set()
+    cid = int(cid_raw)
+    key = (cid, DEV_EMAILS_CONFIG_VAR)
+    now = time.monotonic()
+
+    if use_cache and key in _cache:
+        exp, cached_val = _cache[key]
+        if now < exp:
+            return set(parse_dev_emails(cached_val))
+
+    val: Optional[str] = None
+    conn = None
+    try:
+        conn = await get_client_connection(cid)
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT valor
+                FROM tn_tarjetavirtual_config
+                WHERE variable = %s AND activo = 1
+                LIMIT 1
+                """,
+                (DEV_EMAILS_CONFIG_VAR,),
+            )
+            row = await cursor.fetchone()
+            if row and row[0] is not None:
+                val = decrypt_config_value(row[0])
+    except Exception as e:
+        logger.warning("[db_config] No se pudo leer %s desde tn_tarjetavirtual_config: %s", DEV_EMAILS_CONFIG_VAR, e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    _cache[key] = (now + _CACHE_TTL_SECONDS, val)
+    return set(parse_dev_emails(val))
+
+
+async def is_dev_email(
+    email: Optional[str],
+    client_id: Optional[int] = None,
+) -> bool:
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return False
+    allowed = await get_dev_emails(client_id=client_id)
+    return normalized in allowed
+
+
+async def list_system_config_vars(client_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    """
+    Lista todas las variables de `tn_tarjetavirtual_config` para el panel administrativo
+    de desarrollo. Los valores cifrados (`enc:v2:`) nunca se exponen en texto plano.
+    """
+    cid = int(client_id or DEFAULT_CLIENT_ID)
+    conn = None
+    items: List[Dict[str, Any]] = []
+    try:
+        conn = await get_client_connection(cid)
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT variable, valor, activo
+                FROM tn_tarjetavirtual_config
+                ORDER BY variable ASC
+                """
+            )
+            rows = await cursor.fetchall()
+            for var_name, raw_val, activo in rows or []:
+                if not var_name:
+                    continue
+                encrypted = is_encrypted_config_value(raw_val)
+                items.append(
+                    {
+                        "variable": str(var_name).strip(),
+                        "valor": "" if encrypted else str(raw_val or ""),
+                        "activo": bool(activo),
+                        "is_encrypted": encrypted,
+                    }
+                )
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return items
+
+
+async def upsert_system_config_var(
+    variable: str,
+    valor: Optional[str],
+    activo: bool = True,
+    encrypt: bool = False,
+    keep_existing_secret: bool = False,
+    client_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Crea o actualiza una variable en `tn_tarjetavirtual_config` e invalida la caché en memoria.
+    """
+    var_name = (variable or "").strip()
+    if not _VAR_NAME_RE.match(var_name):
+        raise ValueError(
+            "El nombre de la variable debe tener entre 2 y 100 caracteres (letras, números, '_', '-' o '.')."
+        )
+
+    raw_input = "" if valor is None else str(valor).strip()
+
+    if var_name == DEV_EMAILS_CONFIG_VAR:
+        if not activo:
+            raise ValueError(f"La variable {DEV_EMAILS_CONFIG_VAR} debe permanecer activa.")
+        emails = parse_dev_emails(raw_input)
+        if not emails:
+            raise ValueError(f"Debe registrar al menos un correo autorizado en {DEV_EMAILS_CONFIG_VAR}.")
+        invalid = [e for e in emails if not _EMAIL_RE.match(e)]
+        if invalid:
+            raise ValueError(f"Formato de correo inválido: {', '.join(invalid)}.")
+        raw_input = ";".join(emails)
+        encrypt = False
+
+    cid = int(client_id or DEFAULT_CLIENT_ID)
+    conn = None
+    try:
+        conn = await get_client_connection(cid)
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                SELECT valor
+                FROM tn_tarjetavirtual_config
+                WHERE variable = %s
+                LIMIT 1
+                """,
+                (var_name,),
+            )
+            existing_row = await cursor.fetchone()
+            exists = existing_row is not None
+            existing_val = existing_row[0] if exists else None
+            existing_encrypted = is_encrypted_config_value(existing_val)
+
+            if exists and existing_encrypted and keep_existing_secret and not raw_input:
+                stored_val = str(existing_val)
+                final_encrypted = True
+            else:
+                should_encrypt = bool(encrypt or (existing_encrypted and var_name != DEV_EMAILS_CONFIG_VAR))
+                if should_encrypt:
+                    if not raw_input:
+                        raise ValueError("Debe ingresar un valor para guardar una variable cifrada.")
+                    stored_val = encrypt_config_value(raw_input)
+                    final_encrypted = True
+                else:
+                    stored_val = raw_input
+                    final_encrypted = is_encrypted_config_value(stored_val)
+
+            activo_int = 1 if activo else 0
+            if exists:
+                await cursor.execute(
+                    """
+                    UPDATE tn_tarjetavirtual_config
+                    SET valor = %s, activo = %s
+                    WHERE variable = %s
+                    """,
+                    (stored_val, activo_int, var_name),
+                )
+            else:
+                await cursor.execute(
+                    """
+                    INSERT INTO tn_tarjetavirtual_config (variable, valor, activo)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (var_name, stored_val, activo_int),
+                )
+            await conn.commit()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    clear_config_cache(var_name)
+    return {
+        "variable": var_name,
+        "valor": "" if final_encrypted else stored_val,
+        "activo": bool(activo),
+        "is_encrypted": final_encrypted,
+    }
