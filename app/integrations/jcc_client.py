@@ -6,7 +6,7 @@ from typing import Dict, Any, Optional, List
 from app.services.auditoria_service import AuditoriaService
 from app.repositories.tarjetas_repository import TarjetasRepository
 from app.constants import DEFAULT_CLIENT_ID
-from app.core.db_config import get_config_secret, get_jcc_api_base_url, get_php_bridge_url
+from app.core.db_config import get_config_secret, get_jcc_api_base_url, get_php_bridge_secret, get_php_bridge_url
 
 logger = logging.getLogger("jcc_client")
 
@@ -107,6 +107,10 @@ class JccClient:
         }
         if host_header:
             headers["Host"] = host_header
+        if "/api/TarjetasDigitales" in base_url:
+            bridge_secret = await get_php_bridge_secret(resolved_client_id)
+            if bridge_secret:
+                headers["X-Bridge-Secret"] = bridge_secret
 
         start_time = time.perf_counter()
 
@@ -279,6 +283,10 @@ class JccClient:
         }
         if host_header:
             headers["Host"] = host_header
+        if "/api/TarjetasDigitales" in base_url:
+            bridge_secret = await get_php_bridge_secret(resolved_client_id)
+            if bridge_secret:
+                headers["X-Bridge-Secret"] = bridge_secret
 
         start_time = time.perf_counter()
 
@@ -494,6 +502,10 @@ class JccClient:
         }
         if host_header:
             headers["Host"] = host_header
+        if "/api/TarjetasDigitales" in base_url:
+            bridge_secret = await get_php_bridge_secret(resolved_client_id)
+            if bridge_secret:
+                headers["X-Bridge-Secret"] = bridge_secret
 
         start_time = time.perf_counter()
 
