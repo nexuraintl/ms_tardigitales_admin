@@ -5,7 +5,7 @@ import socket
 import qrcode
 import httpx
 from typing import Dict, Any, Optional, Tuple
-from app.core.db_config import get_php_bridge_url
+from app.core.db_config import get_php_bridge_secret, get_php_bridge_url
 
 logger = logging.getLogger("notificacion_activacion")
 
@@ -100,6 +100,9 @@ async def despachar_correo_activacion(
     }
     if host_header:
         headers_bridge["Host"] = host_header
+    bridge_secret = await get_php_bridge_secret()
+    if bridge_secret:
+        headers_bridge["X-Bridge-Secret"] = bridge_secret
 
     payload = {
         "correo": correo.strip(),
@@ -159,6 +162,9 @@ async def despachar_correo_constancia_activacion(
     }
     if host_header:
         headers_bridge["Host"] = host_header
+    bridge_secret = await get_php_bridge_secret()
+    if bridge_secret:
+        headers_bridge["X-Bridge-Secret"] = bridge_secret
 
     payload = {
         "correo": correo.strip(),
