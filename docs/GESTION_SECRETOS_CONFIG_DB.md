@@ -37,6 +37,7 @@ Implementado de forma idéntica en `app/core/crypto.py` de ambos microservicios 
 | `OTP_AUTH_PASSWORD` | Contraseña de autenticación contra el servicio OTP Nexura | `user` |
 | `RECAPTCHA_SECRET_KEY` | Clave privada de Google reCAPTCHA v3 (verificación de certificados) | `user` |
 | `SCHEDULER_SECRET` | Secreto compartido para el header `X-Scheduler-Secret` de los endpoints Cron | `admin` |
+| `NX9_BRIDGE_SECRET` | Secreto compartido para el header `X-Bridge-Secret` hacia el puente PHP NX9 (`/api/TarjetasDigitales/*`) | `admin`, `user`, `nx9` |
 
 ### B. Constantes y bloques JSON (texto plano)
 
