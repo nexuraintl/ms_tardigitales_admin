@@ -273,6 +273,14 @@ async def get_php_bridge_url(client_id: Optional[int] = None) -> Tuple[str, Opti
     return f"{dominio}/api/TarjetasDigitales", None
 
 
+async def get_php_bridge_secret(client_id: Optional[int] = None) -> str:
+    """
+    Retorna el secreto compartido `NX9_BRIDGE_SECRET` desde `tn_tarjetavirtual_config`
+    para autenticar peticiones hacia `/api/TarjetasDigitales/*` con el header `X-Bridge-Secret`.
+    """
+    return (await get_config_secret("NX9_BRIDGE_SECRET", client_id=client_id) or "").strip()
+
+
 async def get_config_json(
     variable: str,
     client_id: Optional[int] = None,
