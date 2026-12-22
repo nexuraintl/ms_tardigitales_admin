@@ -13,7 +13,7 @@ logger = logging.getLogger("notificacion_activacion")
 def generar_qr_base64(hash_sha256: str) -> str:
     """
     Genera el código QR canónico que codifica el hash SHA-256 de la tarjeta
-    y lo retorna en formato Data URL PNG Base64.
+    y lo retorna en Base64 puro (sin prefijo `data:image/png;base64,` para evitar bloqueos WAF).
     """
     qr = qrcode.QRCode(
         version=1,
@@ -26,7 +26,7 @@ def generar_qr_base64(hash_sha256: str) -> str:
     img = qr.make_image(fill_color="black", back_color="white")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 async def resolver_url_puente_nx9(client_id: Optional[int] = None) -> Tuple[str, Optional[str]]:
