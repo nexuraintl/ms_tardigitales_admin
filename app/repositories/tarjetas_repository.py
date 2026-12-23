@@ -3674,6 +3674,174 @@ class TarjetasRepository:
         finally:
             conn.close()
 
+    async def get_all_auditoria_certificados(
+        self,
+        client_id: Optional[int] = None,
+        page: int = 1,
+        page_size: int = 10,
+        fecha_desde: Optional[str] = None,
+        fecha_hasta: Optional[str] = None,
+        canal: Optional[str] = None,
+        operacion: Optional[str] = None,
+        metodo: Optional[str] = None,
+        codigo_http: Optional[str] = None,
+        texto: Optional[str] = None,
+        sort_dir: str = "desc",
+    ) -> Dict[str, Any]:
+        page_size = min(max(page_size, 1), 50000)
+        page = max(page, 1)
+        order_dir = "ASC" if str(sort_dir).strip().lower() == "asc" else "DESC"
+
+        conn = await get_client_connection(client_id)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_certificados` (
+                      `id` int(11) NOT NULL AUTO_INCREMENT,
+                      `client_id` int(11) NOT NULL DEFAULT 20001,
+                      `fecha_creacion` timestamp NULL DEFAULT current_timestamp(),
+                      `canal` varchar(40) NOT NULL,
+                      `operacion` varchar(80) NOT NULL,
+                      `numero_certificado` varchar(120) DEFAULT NULL,
+                      `tipo_persona` varchar(40) DEFAULT NULL,
+                      `endpoint` varchar(255) NOT NULL,
+                      `metodo` varchar(15) NOT NULL,
+                      `codigo_http` int(11) NOT NULL DEFAULT 200,
+                      `duracion_ms` int(11) DEFAULT NULL,
+                      `correlation_id` varchar(100) DEFAULT NULL,
+                      `signature_code` varchar(150) DEFAULT NULL,
+                      `url` varchar(500) NOT NULL,
+                      `parametros_peticion` longtext DEFAULT NULL,
+                      `cuerpo_respuesta_peticion` longtext DEFAULT NULL,
+                      PRIMARY KEY (`id`),
+                      KEY `idx_aud_cert_client_fecha` (`client_id`, `fecha_creacion`),
+                      KEY `idx_aud_cert_canal` (`canal`),
+                      KEY `idx_aud_cert_operacion` (`operacion`),
+                      KEY `idx_aud_cert_numero` (`numero_certificado`),
+                      KEY `idx_aud_cert_http` (`codigo_http`),
+                      KEY `idx_aud_cert_corr` (`correlation_id`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+                    """
+                )
+
+                where_conditions = ["tac.client_id = %s"]
+                params: list = [client_id]
+
+                if fecha_desde and fecha_desde.strip():
+                    where_conditions.append("tac.fecha_creacion >= %s")
+                    params.append(fecha_desde.strip())
+
+                if fecha_hasta and fecha_hasta.strip():
+                    where_conditions.append("tac.fecha_creacion <= %s")
+                    params.append(fecha_hasta.strip())
+
+                if canal and canal.strip() and canal != "Todos":
+                    where_conditions.append("tac.canal = %s")
+                    params.append(canal.strip())
+
+                if operacion and operacion.strip() and operacion != "Todos":
+                    where_conditions.append("tac.operacion = %s")
+                    params.append(operacion.strip())
+
+                if metodo and metodo.strip() and metodo != "Todos":
+                    where_conditions.append("UPPER(tac.metodo) = %s")
+                    params.append(metodo.strip().upper())
+
+                if codigo_http is not None and str(codigo_http).strip() != "" and str(codigo_http) != "Todos":
+                    http_val = str(codigo_http).strip()
+                    if http_val == "2":
+                        where_conditions.append("tac.codigo_http BETWEEN 200 AND 299")
+                    elif http_val == "4":
+                        where_conditions.append("tac.codigo_http BETWEEN 400 AND 499")
+                    elif http_val == "5":
+                        where_conditions.append("tac.codigo_http BETWEEN 500 AND 599")
+                    elif http_val == "0":
+                        where_conditions.append("(tac.codigo_http IS NULL OR tac.codigo_http = 0)")
+                    elif http_val.isdigit():
+                        where_conditions.append("tac.codigo_http = %s")
+                        params.append(int(http_val))
+
+                if texto and texto.strip():
+                    t = f"%{texto.strip()}%"
+                    where_conditions.append(
+                        "(tac.numero_certificado LIKE %s OR tac.signature_code LIKE %s OR tac.correlation_id LIKE %s OR tac.parametros_peticion LIKE %s OR tac.cuerpo_respuesta_peticion LIKE %s OR tac.url LIKE %s OR tac.endpoint LIKE %s)"
+                    )
+                    params.extend([t, t, t, t, t, t, t])
+
+                where_clause = " AND ".join(where_conditions)
+
+                count_query = f"""
+                    SELECT COUNT(*) as total
+                    FROM tn_tarjetavirtual_auditoria_certificados tac
+                    WHERE {where_clause};
+                """
+                await cursor.execute(count_query, tuple(params))
+                count_result = await cursor.fetchone()
+                total_records = count_result['total'] if count_result else 0
+                total_pages = math.ceil(total_records / page_size) if total_records > 0 else 0
+
+                if total_records == 0:
+                    return {
+                        "data": [],
+                        "total": 0,
+                        "page": page,
+                        "page_size": page_size,
+                        "total_pages": 0
+                    }
+
+                offset = (page - 1) * page_size
+                data_query = f"""
+                    SELECT
+                        tac.id,
+                        DATE_FORMAT(tac.fecha_creacion, '%%Y-%%m-%%d %%H:%%i:%%s') AS fecha_hora,
+                        tac.canal,
+                        tac.operacion,
+                        tac.numero_certificado,
+                        tac.tipo_persona,
+                        tac.endpoint,
+                        tac.metodo,
+                        tac.codigo_http,
+                        tac.duracion_ms,
+                        tac.correlation_id,
+                        tac.signature_code,
+                        tac.url,
+                        tac.parametros_peticion,
+                        tac.cuerpo_respuesta_peticion
+                    FROM tn_tarjetavirtual_auditoria_certificados tac
+                    WHERE {where_clause}
+                    ORDER BY tac.fecha_creacion {order_dir}, tac.id {order_dir}
+                    LIMIT %s OFFSET %s;
+                """
+                data_params = tuple(params) + (page_size, offset)
+                await cursor.execute(data_query, data_params)
+                rows = await cursor.fetchall()
+
+                for item in rows:
+                    if item.get('cuerpo_respuesta_peticion'):
+                        try:
+                            item['cuerpo_respuesta_peticion'] = json.loads(item['cuerpo_respuesta_peticion'])
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    if item.get('parametros_peticion'):
+                        try:
+                            item['parametros_peticion'] = json.loads(item['parametros_peticion'])
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+
+                return {
+                    "data": rows,
+                    "total": total_records,
+                    "page": page,
+                    "page_size": page_size,
+                    "total_pages": total_pages
+                }
+        except Exception as e:
+            print(f"Error al obtener el listado de auditoría de certificados: {e}")
+            raise e
+        finally:
+            conn.close()
+
     # =========================================================================
     # GESTIÓN DE LOTES Y COLA DE EMISIÓN MASIVA (HU-JCC-006)
     # =========================================================================

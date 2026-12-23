@@ -92,6 +92,7 @@ class PERMISSIONS:
     # 13. Auditoría API
     AUDITORIA_API_REG = "auditoriaApiReg"
     AUDITORIA_MOVIL_REG = "auditoriaMovilReg"
+    AUDITORIA_CERTIFICADOS_REG = "auditoriaCertificadosReg"
 
     # 14. Plantilla de activación
     PLANT_ACT_CONTADORES = "plantActContadores"
