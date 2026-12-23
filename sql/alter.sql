@@ -216,6 +216,33 @@ CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_movil` (
   KEY `idx_auditoria_movil_corr` (`correlation_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- [2026-12-22] Tabla de auditoría de certificados digitales (entradas MyJCC POST /certificados/procesar y consumos salientes CamerCloud)
+CREATE TABLE IF NOT EXISTS `tn_tarjetavirtual_auditoria_certificados` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `client_id` int(11) NOT NULL DEFAULT 20001,
+  `fecha_creacion` timestamp NULL DEFAULT current_timestamp(),
+  `canal` varchar(40) NOT NULL,
+  `operacion` varchar(80) NOT NULL,
+  `numero_certificado` varchar(120) DEFAULT NULL,
+  `tipo_persona` varchar(40) DEFAULT NULL,
+  `endpoint` varchar(255) NOT NULL,
+  `metodo` varchar(15) NOT NULL,
+  `codigo_http` int(11) NOT NULL DEFAULT 200,
+  `duracion_ms` int(11) DEFAULT NULL,
+  `correlation_id` varchar(100) DEFAULT NULL,
+  `signature_code` varchar(150) DEFAULT NULL,
+  `url` varchar(500) NOT NULL,
+  `parametros_peticion` longtext DEFAULT NULL,
+  `cuerpo_respuesta_peticion` longtext DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_aud_cert_client_fecha` (`client_id`, `fecha_creacion`),
+  KEY `idx_aud_cert_canal` (`canal`),
+  KEY `idx_aud_cert_operacion` (`operacion`),
+  KEY `idx_aud_cert_numero` (`numero_certificado`),
+  KEY `idx_aud_cert_http` (`codigo_http`),
+  KEY `idx_aud_cert_corr` (`correlation_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 
 
 
