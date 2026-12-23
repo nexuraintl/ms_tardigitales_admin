@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 from app.core.db_config import get_camercloud_config, get_config_secret
+from app.services.auditoria_certificados_service import registrar_auditoria_certificado
 
 logger = logging.getLogger("camercloud_signature")
 COLOMBIA_TZ = timezone(timedelta(hours=-5))
@@ -30,6 +31,21 @@ class CamercloudError(Exception):
 
 class CamercloudNoCertificateError(CamercloudError):
     """El sistema cliente en CamerCloud no tiene un certificado .p12 activo para firma desatendida."""
+
+
+def _parse_response_for_audit(resp: httpx.Response, *, is_binary_pdf: bool = False) -> Any:
+    if is_binary_pdf and resp.status_code == 200:
+        size_bytes = len(resp.content or b"")
+        return {
+            "tipo_respuesta": resp.headers.get("content-type", "application/pdf"),
+            "tamano_bytes": size_bytes,
+            "tamano_kb": round(size_bytes / 1024, 2),
+        }
+    try:
+        return resp.json()
+    except Exception:
+        text = (resp.text or "").strip()
+        return {"texto_respuesta": text[:2000]} if text else {"texto_respuesta": ""}
 
 
 class CamercloudSignatureService:
@@ -78,6 +94,71 @@ class CamercloudSignatureService:
         cls._token_expires_at = 0.0
         cls._cached_certificate_code = None
 
+    async def _audited_call(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        endpoint: str,
+        operacion: str,
+        headers: Optional[Dict[str, str]] = None,
+        json_body: Any = None,
+        form_data: Optional[Dict[str, Any]] = None,
+        numero_certificado: Optional[str] = None,
+        signature_code: Optional[str] = None,
+        is_binary_pdf: bool = False,
+    ) -> httpx.Response:
+        started_at = time.perf_counter()
+        req_payload = json_body if json_body is not None else form_data
+        try:
+            resp = await client.request(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                data=form_data,
+            )
+            duracion_ms = int((time.perf_counter() - started_at) * 1000)
+            res_body = _parse_response_for_audit(resp, is_binary_pdf=is_binary_pdf)
+
+            detected_sig = signature_code
+            if not detected_sig and isinstance(res_body, list) and res_body and isinstance(res_body[0], dict):
+                detected_sig = str(res_body[0].get("signatureCode") or "").strip() or None
+            elif not detected_sig and isinstance(res_body, dict):
+                detected_sig = str(res_body.get("signatureCode") or "").strip() or None
+
+            await registrar_auditoria_certificado(
+                canal="CAMERCLOUD_OUT",
+                operacion=operacion,
+                metodo=method,
+                endpoint=endpoint,
+                url=url,
+                codigo_http=resp.status_code,
+                duracion_ms=duracion_ms,
+                numero_certificado=numero_certificado,
+                signature_code=detected_sig,
+                parametros_peticion=req_payload,
+                cuerpo_respuesta_peticion=res_body,
+            )
+            return resp
+        except Exception as exc:
+            duracion_ms = int((time.perf_counter() - started_at) * 1000)
+            await registrar_auditoria_certificado(
+                canal="CAMERCLOUD_OUT",
+                operacion=operacion,
+                metodo=method,
+                endpoint=endpoint,
+                url=url,
+                codigo_http=0,
+                duracion_ms=duracion_ms,
+                numero_certificado=numero_certificado,
+                signature_code=signature_code,
+                parametros_peticion=req_payload,
+                cuerpo_respuesta_peticion={"error_conexion": str(exc)},
+            )
+            raise
+
     async def obtener_token(self, force_refresh: bool = False) -> str:
         """
         Obtiene y cachea el token OAuth2 Bearer de cliente en memoria.
@@ -105,10 +186,14 @@ class CamercloudSignatureService:
                 "grant_type": "client_credentials",
             }
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(
-                    url,
-                    data=form_data,
+                resp = await self._audited_call(
+                    client=client,
+                    method="POST",
+                    url=url,
+                    endpoint="/oauth2/v1/token",
+                    operacion="camercloud_token",
                     headers={"Accept": "application/json"},
+                    form_data=form_data,
                 )
 
             if resp.status_code != 200:
@@ -140,8 +225,12 @@ class CamercloudSignatureService:
         await self._sync_config()
         url = f"{self.base_url}/api/v1/client/{self.client_id}/certificate"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(
-                url,
+            resp = await self._audited_call(
+                client=client,
+                method="GET",
+                url=url,
+                endpoint="/api/v1/client/{client_id}/certificate",
+                operacion="camercloud_certificados",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "application/json",
@@ -168,7 +257,11 @@ class CamercloudSignatureService:
         self.__class__._cached_certificate_code = first_code
         return first_code
 
-    async def descargar_pdf_firmado(self, signature_code: str) -> Optional[bytes]:
+    async def descargar_pdf_firmado(
+        self,
+        signature_code: str,
+        numero_certificado: Optional[str] = None,
+    ) -> Optional[bytes]:
         """
         Descarga el binario PDF firmado desde CamerCloud utilizando su signatureCode.
         Usado únicamente como respaldo si un certificado firmado carece de caché local.
@@ -181,15 +274,29 @@ class CamercloudSignatureService:
         token = await self.obtener_token()
         url = f"{self.base_url}/api/v1/signature/download/{code}"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(
-                url,
+            resp = await self._audited_call(
+                client=client,
+                method="GET",
+                url=url,
+                endpoint="/api/v1/signature/download/{signatureCode}",
+                operacion="camercloud_descargar",
                 headers={"Authorization": f"Bearer {token}"},
+                numero_certificado=numero_certificado,
+                signature_code=code,
+                is_binary_pdf=True,
             )
             if resp.status_code == 401:
                 token = await self.obtener_token(force_refresh=True)
-                resp = await client.get(
-                    url,
+                resp = await self._audited_call(
+                    client=client,
+                    method="GET",
+                    url=url,
+                    endpoint="/api/v1/signature/download/{signatureCode}",
+                    operacion="camercloud_descargar",
                     headers={"Authorization": f"Bearer {token}"},
+                    numero_certificado=numero_certificado,
+                    signature_code=code,
+                    is_binary_pdf=True,
                 )
 
         if resp.status_code == 200 and resp.content:
@@ -242,25 +349,35 @@ class CamercloudSignatureService:
         }
         sig_url = f"{self.base_url}/api/v1/signature"
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp_req = await client.post(
-                sig_url,
-                json=req_payload,
+            resp_req = await self._audited_call(
+                client=client,
+                method="POST",
+                url=sig_url,
+                endpoint="/api/v1/signature",
+                operacion="camercloud_crear_firma",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                 },
+                json_body=req_payload,
+                numero_certificado=n_certificado,
             )
             if resp_req.status_code == 401:
                 token = await self.obtener_token(force_refresh=True)
-                resp_req = await client.post(
-                    sig_url,
-                    json=req_payload,
+                resp_req = await self._audited_call(
+                    client=client,
+                    method="POST",
+                    url=sig_url,
+                    endpoint="/api/v1/signature",
+                    operacion="camercloud_crear_firma",
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Content-Type": "application/json",
                         "Accept": "application/json",
                     },
+                    json_body=req_payload,
+                    numero_certificado=n_certificado,
                 )
 
             if resp_req.status_code != 200:
@@ -277,14 +394,19 @@ class CamercloudSignatureService:
                 )
 
             exec_url = f"{self.base_url}/api/v1/signature/{exe_code}/execute"
-            resp_exec = await client.post(
-                exec_url,
-                json={},
+            resp_exec = await self._audited_call(
+                client=client,
+                method="POST",
+                url=exec_url,
+                endpoint="/api/v1/signature/{exeCode}/execute",
+                operacion="camercloud_ejecutar_firma",
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                 },
+                json_body={},
+                numero_certificado=n_certificado,
             )
 
         if resp_exec.status_code != 200:
@@ -301,7 +423,9 @@ class CamercloudSignatureService:
         if signed_b64:
             signed_pdf_bytes = base64.b64decode(signed_b64)
         elif signature_code:
-            signed_pdf_bytes = await self.descargar_pdf_firmado(signature_code)
+            signed_pdf_bytes = await self.descargar_pdf_firmado(
+                signature_code, numero_certificado=n_certificado
+            )
 
         if not signed_pdf_bytes:
             raise CamercloudError(

@@ -1651,6 +1651,48 @@ class TarjetasService:
                 tabla_afectada="tn_tarjetavirtual_auditoria_movil",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    async def list_auditoria_certificados(
+        self,
+        client_id: Optional[int] = None,
+        page: int = 1,
+        page_size: int = 10,
+        fecha_desde: Optional[str] = None,
+        fecha_hasta: Optional[str] = None,
+        canal: Optional[str] = None,
+        operacion: Optional[str] = None,
+        metodo: Optional[str] = None,
+        codigo_http: Optional[str] = None,
+        texto: Optional[str] = None,
+        sort_dir: str = "desc",
+    ) -> Dict[str, Any]:
+        try:
+            page_size = min(max(page_size, 1), 50000)
+            return await self.repository.get_all_auditoria_certificados(
+                client_id=client_id or DEFAULT_CLIENT_ID,
+                page=page,
+                page_size=page_size,
+                fecha_desde=fecha_desde,
+                fecha_hasta=fecha_hasta,
+                canal=canal,
+                operacion=operacion,
+                metodo=metodo,
+                codigo_http=codigo_http,
+                texto=texto,
+                sort_dir=sort_dir,
+            )
+        except PipelineException:
+            raise
+        except Exception as e:
+            print(f"[TarjetasService] Error al listar la auditoría de certificados: {e}")
+            raise PipelineException(
+                etapa="REGISTRO_AUDITORIA",
+                mensaje="No fue posible cargar la lista de auditoría de certificados.",
+                detalle_tecnico=str(e),
+                cliente_id=client_id,
+                tabla_afectada="tn_tarjetavirtual_auditoria_certificados",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
     async def activar_tarjeta_movil(self, payload: ActivacionMovilRequestSchema) -> Dict[str, Any]:
         client_id = payload.client_id or DEFAULT_CLIENT_ID
         # 1. Obtener tarjeta por hash privado de activación

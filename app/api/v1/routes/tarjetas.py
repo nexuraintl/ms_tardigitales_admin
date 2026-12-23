@@ -684,6 +684,38 @@ async def list_auditoria_movil(
         sort_dir=sort_dir,
     )
 
+@router.get(
+    "/auditoria-certificados/list",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(require_permission(PERMISSIONS.AUDITORIA_CERTIFICADOS_REG))],
+)
+async def list_auditoria_certificados(
+    client_id: Optional[int] = Query(None, description="ID de la entidad cliente"),
+    page: int = Query(1, ge=1, description="Número de página a consultar"),
+    page_size: int = Query(10, ge=1, le=50000, description="Cantidad de registros por página (máx 50000)"),
+    fecha_desde: Optional[str] = Query(None, description="Fecha y hora desde (YYYY-MM-DD HH:MM)"),
+    fecha_hasta: Optional[str] = Query(None, description="Fecha y hora hasta (YYYY-MM-DD HH:MM)"),
+    canal: Optional[str] = Query(None, description="Canal (MYJCC_IN, CAMERCLOUD_OUT)"),
+    operacion: Optional[str] = Query(None, description="Operación específica"),
+    metodo: Optional[str] = Query(None, description="Método HTTP (GET, POST)"),
+    codigo_http: Optional[str] = Query(None, description="Grupo HTTP (2, 4, 5, 0) o código exacto"),
+    texto: Optional[str] = Query(None, description="Texto a buscar en certificado, correlación, firma, petición o respuesta"),
+    sort_dir: str = Query("desc", description="Orden por fecha y hora (asc o desc)"),
+):
+    return await service.list_auditoria_certificados(
+        client_id=client_id,
+        page=page,
+        page_size=page_size,
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        canal=canal,
+        operacion=operacion,
+        metodo=metodo,
+        codigo_http=codigo_http,
+        texto=texto,
+        sort_dir=sort_dir,
+    )
+
 # Contador creacion
 @router.post(
     '/contador/create',
