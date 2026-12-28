@@ -19,6 +19,7 @@ import io
 import os
 import re
 import base64
+from html import escape as xml_escape
 import qrcode
 from PIL import Image as PILImage, ImageDraw as PILImageDraw, ImageOps as PILImageOps
 from svglib.svglib import svg2rlg, register_font
@@ -95,35 +96,62 @@ class PdfGeneratorService:
         return buf.getvalue()
 
     @staticmethod
-    def _wrap_two_lines(text: str, max_chars: int = 31) -> list:
+    def _measure_text_width(text: str, font_size: float, font_name: str = "Satoshi-Bold") -> float:
+        """Mide el ancho real en puntos usando la fuente registrada (con fallback seguro)."""
+        try:
+            return pdfmetrics.stringWidth(text, font_name, font_size)
+        except KeyError:
+            return pdfmetrics.stringWidth(text, "Helvetica-Bold", font_size)
+
+    @classmethod
+    def _fit_multiline_text(
+        cls,
+        text: str,
+        max_width: float,
+        y_start: float,
+        y_max: float,
+        font_name: str = "Satoshi-Bold",
+        initial_size: float = 11.0,
+        min_size: float = 5.0,
+    ) -> tuple:
         """
-        Divide un texto largo por palabras en hasta 2 renglones para aprovechar
-        el espacio vertical de la tarjeta sin ocultar ni truncar en una sola línea.
+        Ajusta un texto completo dentro del ancho y alto disponibles sin recortar ni
+        agregar puntos suspensivos. Mantiene 11 pt mientras quepa y solo reduce el
+        tamaño de fuente si requiere más espacio vertical.
         """
-        clean = " ".join(str(text or "").strip().split())
-        if not clean:
-            return ["-"]
-        if len(clean) <= max_chars:
-            return [clean]
+        words = str(text or "").split() or ["-"]
+        safe_width = max(float(max_width), 80.0)
+        size = float(initial_size)
 
-        words = clean.split(" ")
-        line1 = ""
-        idx = 0
-        for i, w in enumerate(words):
-            candidate = f"{line1} {w}".strip() if line1 else w
-            if len(candidate) <= max_chars or not line1:
-                line1 = candidate[:max_chars]
-                idx = i + 1
-            else:
-                break
+        while True:
+            lines = []
+            current = ""
+            for word in words:
+                # Si una sola palabra supera el ancho de la columna, se divide sin recortar
+                while cls._measure_text_width(word, size, font_name) > safe_width:
+                    if current:
+                        lines.append(current)
+                        current = ""
+                    cut = len(word)
+                    while cut > 1 and cls._measure_text_width(word[:cut], size, font_name) > safe_width:
+                        cut -= 1
+                    lines.append(word[:cut])
+                    word = word[cut:]
 
-        rest = " ".join(words[idx:]).strip()
-        if not rest:
-            return [line1]
+                candidate = f"{current} {word}".strip()
+                if cls._measure_text_width(candidate, size, font_name) <= safe_width:
+                    current = candidate
+                else:
+                    if current:
+                        lines.append(current)
+                    current = word
+            if current:
+                lines.append(current)
 
-        if len(rest) > max_chars + 3:
-            rest = rest[:max_chars].rstrip() + "..."
-        return [line1, rest]
+            line_height = size * 1.2
+            if y_start + (len(lines) - 1) * line_height <= y_max or size <= min_size:
+                return size, line_height, lines
+            size = round(size - 0.5, 2)
 
     @classmethod
     def _prepare_rounded_photo(
@@ -295,112 +323,132 @@ class PdfGeneratorService:
         lbl_ies = "Institución de educación superior" if tipo_tarjeta == "contadores" else "Tipo de registro"
 
         # 6. ALINEAR PERFECTAMENTE LA COLUMNA DERECHA (Requerimiento 3: text-anchor="end" x="458")
+        esc_lbl_tarjeta = xml_escape(lbl_tarjeta)
+        esc_val_tarjeta = xml_escape(val_tarjeta)
+        esc_val_fecha = xml_escape(val_fecha)
+        esc_lbl_nombre = xml_escape(lbl_nombre)
+        esc_lbl_doc = xml_escape(lbl_doc)
+        esc_val_documento = xml_escape(val_documento)
+        esc_lbl_ies = xml_escape(lbl_ies)
+        esc_val_resolucion = xml_escape(val_resolucion)
+
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Tarjeta profesional</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12"><tspan x="458" y="114.904">{lbl_tarjeta}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12"><tspan x="458" y="114.904">{esc_lbl_tarjeta}</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>492031-T</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="22" font-weight="bold"><tspan x="458" y="147.754">{val_tarjeta}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="22" font-weight="bold"><tspan x="458" y="147.754">{esc_val_tarjeta}</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Fecha Res\. Inscripci&#xf3;n</tspan>\s*</text>',
-            '<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12"><tspan x="458" y="180.904">Fecha Res. Inscripci&#xf3;n</tspan></text>',
+            lambda _: '<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12"><tspan x="458" y="180.904">Fecha Res. Inscripci&#xf3;n</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>06 - Feb - 2026</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12" font-weight="bold"><tspan x="458" y="205.404">{val_fecha}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12" font-weight="bold"><tspan x="458" y="205.404">{esc_val_fecha}</tspan></text>',
             svg
         )
 
-        # Eliminar el clipPath restrictivo clip2_270_2849 sobre Nombre para permitir 2 renglones completos
+        # Eliminar el clipPath restrictivo clip2_270_2849 sobre Nombre para permitir múltiples renglones completos
         svg = re.sub(
             r'<g clip-path="url\(#clip2_270_2849\)">\s*(<text[^>]*>\s*<tspan[^>]*>Andr&#xe9;s Felipe Torres C&#xe1;rdenas</tspan>\s*</text>)\s*</g>',
             r'\1',
             svg
         )
 
-        # Dividir Nombre e Institución de Educación Superior en hasta 2 renglones (fuente 11pt bold)
-        nombre_lines = cls._wrap_two_lines(val_nombre, max_chars=31)
-        ies_lines = cls._wrap_two_lines(val_ies, max_chars=31)
-
+        # Ajustar Nombre/Razón Social e Institución/Tipo de Registro por ancho real sin truncar ni agregar "..."
+        ancho_nombre = 458.0 - 151.0 - cls._measure_text_width(val_documento, 13.0) - 12.0
+        tam_nombre, salto_nombre, nombre_lines = cls._fit_multiline_text(
+            val_nombre, ancho_nombre, y_start=267.0, y_max=296.0
+        )
         if len(nombre_lines) == 1:
-            nombre_tspans = f'<tspan x="151" y="269">{nombre_lines[0]}</tspan>'
+            nombre_tspans = f'<tspan x="151" y="269">{xml_escape(nombre_lines[0])}</tspan>'
         else:
-            nombre_tspans = f'<tspan x="151" y="268">{nombre_lines[0]}</tspan><tspan x="151" y="282">{nombre_lines[1]}</tspan>'
+            nombre_tspans = "".join(
+                f'<tspan x="151" y="{267.0 + i * salto_nombre:.1f}">{xml_escape(line)}</tspan>'
+                for i, line in enumerate(nombre_lines)
+            )
 
+        ancho_ies = 458.0 - 151.0 - cls._measure_text_width(val_resolucion, 13.0) - 12.0
+        tam_ies, salto_ies, ies_lines = cls._fit_multiline_text(
+            val_ies, ancho_ies, y_start=326.0, y_max=362.0
+        )
         if len(ies_lines) == 1:
-            ies_tspans = f'<tspan x="151" y="327">{ies_lines[0]}</tspan>'
+            ies_tspans = f'<tspan x="151" y="327">{xml_escape(ies_lines[0])}</tspan>'
         else:
-            ies_tspans = f'<tspan x="151" y="326">{ies_lines[0]}</tspan><tspan x="151" y="340">{ies_lines[1]}</tspan>'
+            ies_tspans = "".join(
+                f'<tspan x="151" y="{326.0 + i * salto_ies:.1f}">{xml_escape(line)}</tspan>'
+                for i, line in enumerate(ies_lines)
+            )
 
         # Fila Nombre / Cédula de Ciudadanía
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Nombre</tspan>\s*</text>',
-            f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="252">{lbl_nombre}</tspan></text>',
+            lambda _: f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="252">{esc_lbl_nombre}</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Andr&#xe9;s Felipe Torres C&#xe1;rdenas</tspan>\s*</text>',
-            f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11" font-weight="bold">{nombre_tspans}</text>',
+            lambda _: f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="{tam_nombre:g}" font-weight="bold">{nombre_tspans}</text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>C&#xe9;dula de Ciudadan&#xed;a</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="458" y="252">{lbl_doc}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="458" y="252">{esc_lbl_doc}</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>1\.053\.892\.146</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="13" font-weight="bold"><tspan x="458" y="269">{val_documento}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="13" font-weight="bold"><tspan x="458" y="269">{esc_val_documento}</tspan></text>',
             svg
         )
 
         # Fila Institución de Educación Superior / Res. Inscripción
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Instituci&#xf3;n de Educaci&#xf3;n Superior</tspan>\s*</text>',
-            f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="310">{lbl_ies}</tspan></text>',
+            lambda _: f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="151" y="310">{esc_lbl_ies}</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Universidad de La Salle</tspan>\s*</text>',
-            f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11" font-weight="bold">{ies_tspans}</text>',
+            lambda _: f'<text fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="{tam_ies:g}" font-weight="bold">{ies_tspans}</text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>Res\. Inscripci&#xf3;n</tspan>\s*</text>',
-            '<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="458" y="310">Res. Inscripci&#xf3;n</tspan></text>',
+            lambda _: '<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="11"><tspan x="458" y="310">Res. Inscripci&#xf3;n</tspan></text>',
             svg
         )
 
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>289</tspan>\s*</text>',
-            f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="13" font-weight="bold"><tspan x="458" y="327">{val_resolucion}</tspan></text>',
+            lambda _: f'<text text-anchor="end" fill="#091640" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="13" font-weight="bold"><tspan x="458" y="327">{esc_val_resolucion}</tspan></text>',
             svg
         )
 
         # Ajuste y centrado exacto (x="306", text-anchor="middle") de Director General y Cargo
-        val_director = str(tarjeta.get("nombre_director") or "SANDRA MILENA BARRIOS PULIDO").strip()
-        val_cargo = str(tarjeta.get("cargo_director") or "DIRECTOR GENERAL").strip()
+        val_director = xml_escape(str(tarjeta.get("nombre_director") or "SANDRA MILENA BARRIOS PULIDO").strip())
+        val_cargo = xml_escape(str(tarjeta.get("cargo_director") or "DIRECTOR GENERAL").strip())
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>SANDRA MILENA BARRIOS PULIDO</tspan>\s*</text>',
-            f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12" font-weight="bold" letter-spacing="0em"><tspan x="306" y="653.16">{val_director}</tspan></text>',
+            lambda _: f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="12" font-weight="bold" letter-spacing="0em"><tspan x="306" y="653.16">{val_director}</tspan></text>',
             svg
         )
         svg = re.sub(
             r'<text[^>]*>\s*<tspan[^>]*>DIRECTOR GENERAL</tspan>\s*</text>',
-            f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="8" letter-spacing="0em"><tspan x="306" y="673.12">{val_cargo}</tspan></text>',
+            lambda _: f'<text text-anchor="middle" fill="black" style="white-space: pre" xml:space="preserve" font-family="Satoshi Variable" font-size="8" letter-spacing="0em"><tspan x="306" y="673.12">{val_cargo}</tspan></text>',
             svg
         )
 
