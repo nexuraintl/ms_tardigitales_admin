@@ -592,7 +592,7 @@ class TarjetasRepository:
                             ttc.token_verificacion,
                             ttc.consecutivo_soporte_activacion,
                             COALESCE(ttc.version_firma, 1) AS version_firma,
-                            (SELECT DATE_FORMAT(MAX(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = ttc.id AND teh.estado = 'Activa') AS fecha_activacion
+                            (SELECT DATE_FORMAT(MIN(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = ttc.id AND (teh.tipo_tarjeta = 'contadores' OR teh.tipo_tarjeta IS NULL) AND teh.estado = 'Activa') AS fecha_activacion
                     """
                 else:
                     select_fields = """
@@ -619,7 +619,7 @@ class TarjetasRepository:
                             tts.token_verificacion,
                             tts.consecutivo_soporte_activacion,
                             COALESCE(tts.version_firma, 1) AS version_firma,
-                            (SELECT DATE_FORMAT(MAX(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = tts.id AND teh.estado = 'Activa') AS fecha_activacion
+                            (SELECT DATE_FORMAT(MIN(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = tts.id AND (teh.tipo_tarjeta = 'sociedades' OR teh.tipo_tarjeta IS NULL) AND teh.estado = 'Activa') AS fecha_activacion
                     """
 
                 data_query = f"""
@@ -677,7 +677,7 @@ class TarjetasRepository:
             ttc.token_verificacion,
             ttc.consecutivo_soporte_activacion,
             COALESCE(ttc.version_firma, 1) AS version_firma,
-            (SELECT DATE_FORMAT(MAX(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = ttc.id AND teh.estado = 'Activa') AS fecha_activacion
+            (SELECT DATE_FORMAT(MIN(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = ttc.id AND (teh.tipo_tarjeta = 'contadores' OR teh.tipo_tarjeta IS NULL) AND teh.estado = 'Activa') AS fecha_activacion
         FROM tn_tarjetavirtual_contadores ttc
     """
 
@@ -705,7 +705,7 @@ class TarjetasRepository:
             tts.token_verificacion,
             tts.consecutivo_soporte_activacion,
             COALESCE(tts.version_firma, 1) AS version_firma,
-            (SELECT DATE_FORMAT(MAX(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = tts.id AND teh.estado = 'Activa') AS fecha_activacion
+            (SELECT DATE_FORMAT(MIN(teh.fecha), '%%Y-%%m-%%d %%H:%%i:%%s') FROM tn_tarjetavirtual_estados_historial teh WHERE teh.tarjeta_id = tts.id AND (teh.tipo_tarjeta = 'sociedades' OR teh.tipo_tarjeta IS NULL) AND teh.estado = 'Activa') AS fecha_activacion
         FROM tn_tarjetavirtual_sociedades tts
     """
 
@@ -800,26 +800,9 @@ class TarjetasRepository:
         conn = await get_client_connection(client_id)
         try:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
-                # 1. Obtener estados de la tarjeta
-                await cursor.execute(
-                    """
-                    SELECT
-                        id,
-                        tarjeta_id,
-                        estado,
-                        descripcion,
-                        DATE_FORMAT(fecha, '%%Y-%%m-%%d %%H:%%i') AS fecha,
-                        realizado_por
-                    FROM tn_tarjetavirtual_estados_historial
-                    WHERE tarjeta_id = %s
-                    ORDER BY id DESC
-                    """,
-                    (tarjeta_id,)
-                )
-                estados = await cursor.fetchall()
-
-                # 2. Intentar obtener datos básicos de la tarjeta (Contadores o Sociedades según tipo)
+                # 1. Obtener datos básicos de la tarjeta para determinar el tipo real (contadores o sociedades)
                 tarjeta = None
+                tipo_resuelto: Optional[str] = None
                 if tipo and (tipo.lower() == 'sociedad' or tipo.lower() == 'sociedades'):
                     await cursor.execute(
                         """
@@ -846,6 +829,8 @@ class TarjetasRepository:
                         (tarjeta_id,)
                     )
                     tarjeta = await cursor.fetchone()
+                    if tarjeta:
+                        tipo_resuelto = "sociedades"
                 
                 if not tarjeta:
                     await cursor.execute(
@@ -874,6 +859,8 @@ class TarjetasRepository:
                         (tarjeta_id,)
                     )
                     tarjeta = await cursor.fetchone()
+                    if tarjeta:
+                        tipo_resuelto = "contadores"
 
                 if not tarjeta:
                     await cursor.execute(
@@ -901,6 +888,47 @@ class TarjetasRepository:
                         (tarjeta_id,)
                     )
                     tarjeta = await cursor.fetchone()
+                    if tarjeta:
+                        tipo_resuelto = "sociedades"
+
+                if not tipo_resuelto and tipo:
+                    tipo_resuelto = "sociedades" if tipo.lower() in ("sociedad", "sociedades") else "contadores"
+
+                # 2. Obtener estados de la tarjeta filtrados por tipo_tarjeta
+                if tipo_resuelto:
+                    await cursor.execute(
+                        """
+                        SELECT
+                            id,
+                            tarjeta_id,
+                            estado,
+                            descripcion,
+                            DATE_FORMAT(fecha, '%%Y-%%m-%%d %%H:%%i') AS fecha,
+                            realizado_por
+                        FROM tn_tarjetavirtual_estados_historial
+                        WHERE tarjeta_id = %s
+                          AND (tipo_tarjeta = %s OR tipo_tarjeta IS NULL)
+                        ORDER BY id DESC
+                        """,
+                        (tarjeta_id, tipo_resuelto)
+                    )
+                else:
+                    await cursor.execute(
+                        """
+                        SELECT
+                            id,
+                            tarjeta_id,
+                            estado,
+                            descripcion,
+                            DATE_FORMAT(fecha, '%%Y-%%m-%%d %%H:%%i') AS fecha,
+                            realizado_por
+                        FROM tn_tarjetavirtual_estados_historial
+                        WHERE tarjeta_id = %s
+                        ORDER BY id DESC
+                        """,
+                        (tarjeta_id,)
+                    )
+                estados = await cursor.fetchall()
 
                 # 3. Obtener lecturas QR según documento del titular
                 lecturas = []
@@ -2110,10 +2138,10 @@ class TarjetasRepository:
                 
                 try:
                     hist_query = """
-                        INSERT INTO tn_tarjetavirtual_estados_historial (tarjeta_id, estado, descripcion, realizado_por)
-                        VALUES (%s, %s, %s, %s)
+                        INSERT INTO tn_tarjetavirtual_estados_historial (tarjeta_id, tipo_tarjeta, estado, descripcion, realizado_por)
+                        VALUES (%s, %s, %s, %s, %s)
                     """
-                    await cursor.execute(hist_query, (new_id, "Emitida", "Credencial generada correctamente.", "Sistema JCC"))
+                    await cursor.execute(hist_query, (new_id, "contadores", "Emitida", "Credencial generada correctamente.", "Sistema JCC"))
                 except Exception as e_hist:
                     print(f"[TarjetasRepository] Warning: No se pudo crear historial inicial: {e_hist}")
 
@@ -2217,10 +2245,10 @@ class TarjetasRepository:
                 
                 try:
                     hist_query = """
-                        INSERT INTO tn_tarjetavirtual_estados_historial (tarjeta_id, estado, descripcion, realizado_por)
-                        VALUES (%s, %s, %s, %s)
+                        INSERT INTO tn_tarjetavirtual_estados_historial (tarjeta_id, tipo_tarjeta, estado, descripcion, realizado_por)
+                        VALUES (%s, %s, %s, %s, %s)
                     """
-                    await cursor.execute(hist_query, (new_id, "Emitida", "Credencial generada correctamente.", "Sistema JCC"))
+                    await cursor.execute(hist_query, (new_id, "sociedades", "Emitida", "Credencial generada correctamente.", "Sistema JCC"))
                 except Exception as e_hist:
                     print(f"[TarjetasRepository] Warning: No se pudo crear historial inicial: {e_hist}")
 
@@ -2493,10 +2521,10 @@ class TarjetasRepository:
                         await cursor.execute(
                             """
                             INSERT INTO tn_tarjetavirtual_estados_historial
-                                (tarjeta_id, estado, descripcion, fecha, realizado_por)
-                            VALUES (%s, %s, %s, %s, %s)
+                                (tarjeta_id, tipo_tarjeta, estado, descripcion, fecha, realizado_por)
+                            VALUES (%s, %s, %s, %s, %s, %s)
                             """,
-                            (tarjeta_id, "Cancelada", desc_cancel, fecha_sql, usuario_limpio),
+                            (tarjeta_id, tipo_norm, "Cancelada", desc_cancel, fecha_sql, usuario_limpio),
                         )
 
                     hist_id = None
@@ -3308,11 +3336,12 @@ class TarjetasRepository:
                     await cursor.execute(
                         """
                         INSERT INTO tn_tarjetavirtual_estados_historial
-                            (tarjeta_id, estado, descripcion, realizado_por)
-                        VALUES (%s, %s, %s, %s)
+                            (tarjeta_id, tipo_tarjeta, estado, descripcion, realizado_por)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
                         (
                             tarjeta_id,
+                            tipo_norm,
                             "Emitida",
                             "Credencial regenerada y correo de activación reenviado.",
                             usuario_limpio,
@@ -4416,81 +4445,153 @@ class TarjetasRepository:
         app_version: Optional[str] = None,
         client_id: Optional[int] = None
     ) -> bool:
-        tabla = "tn_tarjetavirtual_sociedades" if tipo_tarjeta == "sociedades" else "tn_tarjetavirtual_contadores"
+        tipo_norm = "sociedades" if tipo_tarjeta == "sociedades" else "contadores"
+        tabla = "tn_tarjetavirtual_sociedades" if tipo_norm == "sociedades" else "tn_tarjetavirtual_contadores"
+        device_id_clean = (device_id or "").strip() or None
+        fcm_token_clean = (fcm_token or "").strip() or None
         conn = await get_client_connection(client_id)
         try:
-            async with conn.cursor() as cursor:
-                # 1. Actualizar estado de la tarjeta a 'Activa'
-                if tipo_tarjeta == "sociedades":
+            async with conn.cursor(aiomysql.DictCursor) as cursor:
+                await cursor.execute("START TRANSACTION")
+                try:
                     await cursor.execute(
-                        f"""
-                        UPDATE {tabla}
-                        SET estado = 'Activa',
-                            updated_at = NOW()
-                        WHERE id = %s
-                        """,
+                        f"SELECT estado FROM {tabla} WHERE id = %s FOR UPDATE",
                         (tarjeta_id,)
                     )
-                else:
-                    await cursor.execute(
-                        f"""
-                        UPDATE {tabla}
-                        SET estado = 'Activa',
-                            fecha_estado = NOW()
-                        WHERE id = %s
-                        """,
-                        (tarjeta_id,)
-                    )
+                    fila_actual = await cursor.fetchone() or {}
+                    ya_activa = str(fila_actual.get("estado") or "").strip().lower() in ("activa", "activo")
 
-                # 2. Registrar en historial de estados
-                desc = f"Activación satisfactoria en dispositivo móvil ({device_os or 'Mobile'} - {device_modelo or 'App'})"
-                await cursor.execute(
-                    """
-                    INSERT INTO tn_tarjetavirtual_estados_historial
-                        (tarjeta_id, estado, descripcion, fecha, realizado_por)
-                    VALUES (%s, 'Activa', %s, NOW(), 'App Móvil')
-                    """,
-                    (tarjeta_id, desc)
-                )
+                    # 1. Actualizar estado de la tarjeta a 'Activa' solo si aún no estaba Activa
+                    if not ya_activa:
+                        if tipo_norm == "sociedades":
+                            await cursor.execute(
+                                f"""
+                                UPDATE {tabla}
+                                SET estado = 'Activa',
+                                    updated_at = NOW()
+                                WHERE id = %s
+                                """,
+                                (tarjeta_id,)
+                            )
+                        else:
+                            await cursor.execute(
+                                f"""
+                                UPDATE {tabla}
+                                SET estado = 'Activa',
+                                    fecha_estado = NOW()
+                                WHERE id = %s
+                                """,
+                                (tarjeta_id,)
+                            )
 
-                # 3. Registrar o actualizar dispositivo satélite en tn_tarjetavirtual_dispositivos
-                if device_id or fcm_token:
-                    await cursor.execute(
-                        """
-                        SELECT id FROM tn_tarjetavirtual_dispositivos
-                        WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND device_id = %s
-                        LIMIT 1
-                        """,
-                        (tarjeta_id, tipo_tarjeta, device_id)
-                    )
-                    row = await cursor.fetchone()
-                    if row:
+                    # 2. Registrar o actualizar dispositivo satélite en tn_tarjetavirtual_dispositivos
+                    mismo_dispositivo_activo = False
+                    dispositivos_desactivados = 0
+                    if device_id_clean or fcm_token_clean:
                         await cursor.execute(
                             """
-                            UPDATE tn_tarjetavirtual_dispositivos
-                            SET fcm_token = COALESCE(%s, fcm_token),
-                                device_os = COALESCE(%s, device_os),
-                                device_modelo = COALESCE(%s, device_modelo),
-                                app_version = COALESCE(%s, app_version),
-                                estado = 'activo',
-                                fecha_ultimo_acceso = NOW()
-                            WHERE id = %s
+                            SELECT id, device_id, fcm_token
+                            FROM tn_tarjetavirtual_dispositivos
+                            WHERE tarjeta_id = %s
+                              AND tipo_tarjeta = %s
+                              AND estado = 'activo'
                             """,
-                            (fcm_token, device_os, device_modelo, app_version, row[0])
+                            (tarjeta_id, tipo_norm),
                         )
-                    else:
+                        activos_actuales = await cursor.fetchall() or []
+                        ids_a_desactivar: List[int] = []
+                        for disp in activos_actuales:
+                            disp_dev_id = (disp.get("device_id") or "").strip() or None
+                            disp_fcm = (disp.get("fcm_token") or "").strip() or None
+                            es_mismo = (
+                                (device_id_clean is not None and disp_dev_id == device_id_clean)
+                                or (device_id_clean is None and fcm_token_clean is not None and disp_fcm == fcm_token_clean)
+                            )
+                            if es_mismo:
+                                mismo_dispositivo_activo = True
+                            else:
+                                ids_a_desactivar.append(int(disp["id"]))
+
+                        if ids_a_desactivar:
+                            dispositivos_desactivados = len(ids_a_desactivar)
+                            placeholders = ", ".join(["%s"] * len(ids_a_desactivar))
+                            await cursor.execute(
+                                f"""
+                                UPDATE tn_tarjetavirtual_dispositivos
+                                SET estado = 'inactivo',
+                                    fecha_ultimo_acceso = NOW()
+                                WHERE id IN ({placeholders})
+                                """,
+                                tuple(ids_a_desactivar),
+                            )
+
+                        if device_id_clean:
+                            await cursor.execute(
+                                """
+                                SELECT id FROM tn_tarjetavirtual_dispositivos
+                                WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND device_id = %s
+                                ORDER BY id DESC
+                                LIMIT 1
+                                """,
+                                (tarjeta_id, tipo_norm, device_id_clean)
+                            )
+                        else:
+                            await cursor.execute(
+                                """
+                                SELECT id FROM tn_tarjetavirtual_dispositivos
+                                WHERE tarjeta_id = %s AND tipo_tarjeta = %s AND fcm_token = %s
+                                ORDER BY id DESC
+                                LIMIT 1
+                                """,
+                                (tarjeta_id, tipo_norm, fcm_token_clean)
+                            )
+                        row = await cursor.fetchone()
+                        if row:
+                            await cursor.execute(
+                                """
+                                UPDATE tn_tarjetavirtual_dispositivos
+                                SET fcm_token = COALESCE(%s, fcm_token),
+                                    device_os = COALESCE(%s, device_os),
+                                    device_modelo = COALESCE(%s, device_modelo),
+                                    app_version = COALESCE(%s, app_version),
+                                    fecha_activacion = CASE WHEN estado = 'inactivo' THEN NOW() ELSE fecha_activacion END,
+                                    estado = 'activo',
+                                    fecha_ultimo_acceso = NOW()
+                                WHERE id = %s
+                                """,
+                                (fcm_token_clean, device_os, device_modelo, app_version, row["id"])
+                            )
+                        else:
+                            await cursor.execute(
+                                """
+                                INSERT INTO tn_tarjetavirtual_dispositivos
+                                    (client_id, tarjeta_id, tipo_tarjeta, fcm_token, device_id, device_os, device_modelo, app_version, estado, fecha_activacion, fecha_ultimo_acceso)
+                                VALUES
+                                    (%s, %s, %s, %s, %s, %s, %s, %s, 'activo', NOW(), NOW())
+                                """,
+                                (client_id or DEFAULT_CLIENT_ID, tarjeta_id, tipo_norm, fcm_token_clean, device_id_clean, device_os, device_modelo, app_version)
+                            )
+
+                    # 3. Registrar en historial solo cuando no es sincronización repetida del mismo dispositivo
+                    solo_sincronizacion = (
+                        ya_activa and mismo_dispositivo_activo and dispositivos_desactivados == 0
+                    )
+                    if not solo_sincronizacion:
+                        desc = f"Activación satisfactoria en dispositivo móvil ({device_os or 'Mobile'} - {device_modelo or 'App'})"
                         await cursor.execute(
                             """
-                            INSERT INTO tn_tarjetavirtual_dispositivos
-                                (client_id, tarjeta_id, tipo_tarjeta, fcm_token, device_id, device_os, device_modelo, app_version, estado, fecha_activacion, fecha_ultimo_acceso)
-                            VALUES
-                                (%s, %s, %s, %s, %s, %s, %s, %s, 'activo', NOW(), NOW())
+                            INSERT INTO tn_tarjetavirtual_estados_historial
+                                (tarjeta_id, tipo_tarjeta, estado, descripcion, fecha, realizado_por)
+                            VALUES (%s, %s, 'Activa', %s, NOW(), 'App Móvil')
                             """,
-                            (client_id or DEFAULT_CLIENT_ID, tarjeta_id, tipo_tarjeta, fcm_token, device_id, device_os, device_modelo, app_version)
+                            (tarjeta_id, tipo_norm, desc)
                         )
 
-                await conn.commit()
-                return True
+                    await conn.commit()
+                    return True
+                except Exception:
+                    await conn.rollback()
+                    raise
         finally:
             conn.close()
 
@@ -4579,13 +4680,14 @@ class TarjetasRepository:
                 desc = f"{nuevo_estado} por cambio de estado de registro en MYJCC a {novedad_jcc}"
                 if resolucion:
                     desc += f" (Resolución: {resolucion})"
+                tipo_norm = "sociedades" if tipo_tarjeta == "sociedades" else "contadores"
                 await cursor.execute(
                     """
                     INSERT INTO tn_tarjetavirtual_estados_historial
-                        (tarjeta_id, estado, descripcion, fecha, realizado_por)
-                    VALUES (%s, %s, %s, NOW(), 'Sincronización Automática MYJCC')
+                        (tarjeta_id, tipo_tarjeta, estado, descripcion, fecha, realizado_por)
+                    VALUES (%s, %s, %s, %s, NOW(), 'Sincronización Automática MYJCC')
                     """,
-                    (tarjeta_id, nuevo_estado, desc)
+                    (tarjeta_id, tipo_norm, nuevo_estado, desc)
                 )
                 if nuevo_estado == "Inactiva":
                     await cursor.execute(
