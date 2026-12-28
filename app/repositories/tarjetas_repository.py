@@ -287,6 +287,262 @@ class TarjetasRepository:
                 except Exception as e_perm:
                     print(f"[SchemaMigration] Advertencia sincronizando permisos en tn_user_permsmod: {e_perm}")
 
+                # 6. Migración de hallazgos 2026-12-28 (idempotente, con lock y reporte en tn_tarjetavirtual_config)
+                try:
+                    mig_var_name = "MIGRACION_BD_20261228_RESULTADO"
+                    await cursor.execute(
+                        "SELECT valor FROM tn_tarjetavirtual_config WHERE variable = %s LIMIT 1",
+                        (mig_var_name,),
+                    )
+                    mig_row = await cursor.fetchone()
+                    ya_ejecutada = bool(mig_row and str(mig_row.get("valor") or "").startswith("OK |"))
+
+                    if not ya_ejecutada:
+                        await cursor.execute("SELECT GET_LOCK('nx_mig_hallazgos_20261228', 15) AS locked")
+                        lock_row = await cursor.fetchone()
+                        got_lock = bool(lock_row and lock_row.get("locked") == 1)
+                        if got_lock:
+                            errores_mig: List[str] = []
+                            st_pk = "SKIP"
+                            st_ai = "SKIP"
+                            st_col = "SKIP"
+                            st_idx = "SKIP"
+                            upd_counts = {"cont": 0, "soc": 0, "dev": 0, "fc": 0, "fs": 0, "fa": 0}
+                            totales_str = ""
+                            try:
+                                # 6.1 PRIMARY KEY y AUTO_INCREMENT en tn_tarjetavirtual_configuracion_branding.id
+                                try:
+                                    await cursor.execute(
+                                        """
+                                        SELECT COUNT(*) AS cnt
+                                        FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+                                        WHERE TABLE_SCHEMA = DATABASE()
+                                          AND TABLE_NAME = 'tn_tarjetavirtual_configuracion_branding'
+                                          AND CONSTRAINT_TYPE = 'PRIMARY KEY'
+                                        """
+                                    )
+                                    r_pk = await cursor.fetchone()
+                                    if not r_pk or not r_pk.get("cnt"):
+                                        await cursor.execute(
+                                            "ALTER TABLE tn_tarjetavirtual_configuracion_branding ADD PRIMARY KEY (id)"
+                                        )
+                                        st_pk = "ADDED"
+                                    else:
+                                        st_pk = "OK"
+                                except Exception as e_pk:
+                                    st_pk = "ERR"
+                                    errores_mig.append(f"branding_pk:{e_pk}")
+
+                                try:
+                                    await cursor.execute(
+                                        """
+                                        SELECT COUNT(*) AS cnt
+                                        FROM INFORMATION_SCHEMA.COLUMNS
+                                        WHERE TABLE_SCHEMA = DATABASE()
+                                          AND TABLE_NAME = 'tn_tarjetavirtual_configuracion_branding'
+                                          AND COLUMN_NAME = 'id'
+                                          AND EXTRA LIKE '%auto_increment%'
+                                        """
+                                    )
+                                    r_ai = await cursor.fetchone()
+                                    if not r_ai or not r_ai.get("cnt"):
+                                        await cursor.execute(
+                                            "ALTER TABLE tn_tarjetavirtual_configuracion_branding MODIFY COLUMN id INT(10) UNSIGNED NOT NULL AUTO_INCREMENT"
+                                        )
+                                        st_ai = "ADDED"
+                                    else:
+                                        st_ai = "OK"
+                                except Exception as e_ai:
+                                    st_ai = "ERR"
+                                    errores_mig.append(f"branding_ai:{e_ai}")
+
+                                # 6.2 Columna tipo_tarjeta e índice en tn_tarjetavirtual_estados_historial
+                                try:
+                                    await cursor.execute(
+                                        "SHOW COLUMNS FROM tn_tarjetavirtual_estados_historial LIKE 'tipo_tarjeta'"
+                                    )
+                                    if not await cursor.fetchone():
+                                        await cursor.execute(
+                                            "ALTER TABLE tn_tarjetavirtual_estados_historial ADD COLUMN tipo_tarjeta VARCHAR(50) NULL AFTER tarjeta_id"
+                                        )
+                                        st_col = "ADDED"
+                                    else:
+                                        st_col = "OK"
+                                except Exception as e_col:
+                                    st_col = "ERR"
+                                    errores_mig.append(f"col_tipo:{e_col}")
+
+                                try:
+                                    await cursor.execute(
+                                        "SHOW INDEX FROM tn_tarjetavirtual_estados_historial WHERE Key_name = 'idx_estados_historial_tipo'"
+                                    )
+                                    if not await cursor.fetchone():
+                                        await cursor.execute(
+                                            "ALTER TABLE tn_tarjetavirtual_estados_historial ADD KEY idx_estados_historial_tipo (tipo_tarjeta, tarjeta_id)"
+                                        )
+                                        st_idx = "ADDED"
+                                    else:
+                                        st_idx = "OK"
+                                except Exception as e_idx:
+                                    st_idx = "ERR"
+                                    errores_mig.append(f"idx_tipo:{e_idx}")
+
+                                # 6.3 Backfill de tipo_tarjeta en tn_tarjetavirtual_estados_historial
+                                if st_col in ("ADDED", "OK"):
+                                    try:
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            SET teh.tipo_tarjeta = 'contadores'
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                              AND EXISTS (SELECT 1 FROM tn_tarjetavirtual_contadores ttc WHERE ttc.id = teh.tarjeta_id)
+                                              AND NOT EXISTS (SELECT 1 FROM tn_tarjetavirtual_sociedades tts WHERE tts.id = teh.tarjeta_id)
+                                            """
+                                        )
+                                        upd_counts["cont"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            SET teh.tipo_tarjeta = 'sociedades'
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                              AND EXISTS (SELECT 1 FROM tn_tarjetavirtual_sociedades tts WHERE tts.id = teh.tarjeta_id)
+                                              AND NOT EXISTS (SELECT 1 FROM tn_tarjetavirtual_contadores ttc WHERE ttc.id = teh.tarjeta_id)
+                                            """
+                                        )
+                                        upd_counts["soc"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            INNER JOIN tn_tarjetavirtual_dispositivos d
+                                                ON d.tarjeta_id = teh.tarjeta_id
+                                               AND d.device_id IS NOT NULL
+                                               AND d.device_id <> ''
+                                               AND teh.descripcion LIKE CONCAT('%', d.device_id, '%')
+                                            SET teh.tipo_tarjeta = d.tipo_tarjeta
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                            """
+                                        )
+                                        upd_counts["dev"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            INNER JOIN tn_tarjetavirtual_contadores ttc
+                                                ON ttc.id = teh.tarjeta_id
+                                               AND (
+                                                   ABS(TIMESTAMPDIFF(SECOND, teh.fecha, ttc.fecha_emision)) <= 5
+                                                   OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(ttc.fecha_emision, INTERVAL 5 HOUR))) <= 5
+                                               )
+                                            LEFT JOIN tn_tarjetavirtual_sociedades tts
+                                                ON tts.id = teh.tarjeta_id
+                                               AND (
+                                                   ABS(TIMESTAMPDIFF(SECOND, teh.fecha, tts.fecha_emision)) <= 5
+                                                   OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(tts.fecha_emision, INTERVAL 5 HOUR))) <= 5
+                                               )
+                                            SET teh.tipo_tarjeta = 'contadores'
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                              AND tts.id IS NULL
+                                            """
+                                        )
+                                        upd_counts["fc"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            INNER JOIN tn_tarjetavirtual_sociedades tts
+                                                ON tts.id = teh.tarjeta_id
+                                               AND (
+                                                   ABS(TIMESTAMPDIFF(SECOND, teh.fecha, tts.fecha_emision)) <= 5
+                                                   OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(tts.fecha_emision, INTERVAL 5 HOUR))) <= 5
+                                               )
+                                            LEFT JOIN tn_tarjetavirtual_contadores ttc
+                                                ON ttc.id = teh.tarjeta_id
+                                               AND (
+                                                   ABS(TIMESTAMPDIFF(SECOND, teh.fecha, ttc.fecha_emision)) <= 5
+                                                   OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(ttc.fecha_emision, INTERVAL 5 HOUR))) <= 5
+                                               )
+                                            SET teh.tipo_tarjeta = 'sociedades'
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                              AND ttc.id IS NULL
+                                            """
+                                        )
+                                        upd_counts["fs"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            UPDATE tn_tarjetavirtual_estados_historial teh
+                                            INNER JOIN tn_tarjetavirtual_dispositivos d
+                                                ON d.tarjeta_id = teh.tarjeta_id
+                                               AND (
+                                                   ABS(TIMESTAMPDIFF(SECOND, teh.fecha, d.fecha_activacion)) <= 5
+                                                   OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(d.fecha_activacion, INTERVAL 5 HOUR))) <= 5
+                                               )
+                                            SET teh.tipo_tarjeta = d.tipo_tarjeta
+                                            WHERE teh.tipo_tarjeta IS NULL
+                                              AND teh.estado = 'Activa'
+                                            """
+                                        )
+                                        upd_counts["fa"] = max(cursor.rowcount or 0, 0)
+
+                                        await cursor.execute(
+                                            """
+                                            SELECT
+                                                COALESCE(teh.tipo_tarjeta,
+                                                    CASE WHEN ttc.id IS NULL AND tts.id IS NULL THEN 'NULL_HUERFANO' ELSE 'NULL_AMBIGUO' END
+                                                ) AS est,
+                                                COUNT(*) AS total
+                                            FROM tn_tarjetavirtual_estados_historial teh
+                                            LEFT JOIN tn_tarjetavirtual_contadores ttc ON ttc.id = teh.tarjeta_id
+                                            LEFT JOIN tn_tarjetavirtual_sociedades tts ON tts.id = teh.tarjeta_id
+                                            GROUP BY est
+                                            """
+                                        )
+                                        tot_rows = await cursor.fetchall() or []
+                                        totales_str = ",".join(
+                                            f"{r.get('est')}={r.get('total')}" for r in tot_rows
+                                        )
+                                    except Exception as e_bf:
+                                        errores_mig.append(f"backfill:{e_bf}")
+
+                                # 6.4 Guardar resultado visible en Desarrollo -> Configuración del sistema
+                                fecha_mig = datetime.now(COLOMBIA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                                estado_global = "ERROR" if errores_mig else "OK"
+                                bf_str = ",".join(f"{k}={v}" for k, v in upd_counts.items())
+                                resumen_mig = (
+                                    f"{estado_global} | {fecha_mig} | "
+                                    f"branding(pk={st_pk},ai={st_ai}) | "
+                                    f"historial(col={st_col},idx={st_idx}) | "
+                                    f"backfill({bf_str}) | "
+                                    f"totales({totales_str})"
+                                )
+                                if errores_mig:
+                                    resumen_mig += " | err=" + "; ".join(errores_mig)[:350]
+
+                                await cursor.execute(
+                                    "SELECT 1 FROM tn_tarjetavirtual_config WHERE variable = %s LIMIT 1",
+                                    (mig_var_name,),
+                                )
+                                if await cursor.fetchone():
+                                    await cursor.execute(
+                                        "UPDATE tn_tarjetavirtual_config SET valor = %s, activo = 1 WHERE variable = %s",
+                                        (resumen_mig, mig_var_name),
+                                    )
+                                else:
+                                    await cursor.execute(
+                                        "INSERT INTO tn_tarjetavirtual_config (variable, valor, activo) VALUES (%s, %s, 1)",
+                                        (mig_var_name, resumen_mig),
+                                    )
+                                print(f"[SchemaMigration] {mig_var_name}: {resumen_mig}")
+                            finally:
+                                try:
+                                    await cursor.execute("SELECT RELEASE_LOCK('nx_mig_hallazgos_20261228')")
+                                except Exception:
+                                    pass
+                except Exception as e_mig:
+                    print(f"[SchemaMigration] Advertencia en migración de hallazgos 2026-12-28: {e_mig}")
+
                 await conn.commit()
         finally:
             conn.close()
