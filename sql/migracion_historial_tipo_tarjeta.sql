@@ -47,8 +47,60 @@ INNER JOIN tn_tarjetavirtual_dispositivos d
 SET teh.tipo_tarjeta = d.tipo_tarjeta
 WHERE teh.tipo_tarjeta IS NULL;
 
--- 5. Verificación: revisar si quedaron registros ambiguos pendientes por clasificar
-SELECT id, tarjeta_id, tipo_tarjeta, estado, descripcion, fecha, realizado_por
-FROM tn_tarjetavirtual_estados_historial
-WHERE tipo_tarjeta IS NULL
-ORDER BY tarjeta_id, id;
+-- 5. Backfill por fecha_emision contra contadores (hora igual o desfase -5h UTC/Colombia)
+UPDATE tn_tarjetavirtual_estados_historial teh
+INNER JOIN tn_tarjetavirtual_contadores ttc
+    ON ttc.id = teh.tarjeta_id
+   AND (
+       ABS(TIMESTAMPDIFF(SECOND, teh.fecha, ttc.fecha_emision)) <= 5
+       OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(ttc.fecha_emision, INTERVAL 5 HOUR))) <= 5
+   )
+LEFT JOIN tn_tarjetavirtual_sociedades tts
+    ON tts.id = teh.tarjeta_id
+   AND (
+       ABS(TIMESTAMPDIFF(SECOND, teh.fecha, tts.fecha_emision)) <= 5
+       OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(tts.fecha_emision, INTERVAL 5 HOUR))) <= 5
+   )
+SET teh.tipo_tarjeta = 'contadores'
+WHERE teh.tipo_tarjeta IS NULL
+  AND tts.id IS NULL;
+
+-- 6. Backfill por fecha_emision contra sociedades (hora igual o desfase -5h UTC/Colombia)
+UPDATE tn_tarjetavirtual_estados_historial teh
+INNER JOIN tn_tarjetavirtual_sociedades tts
+    ON tts.id = teh.tarjeta_id
+   AND (
+       ABS(TIMESTAMPDIFF(SECOND, teh.fecha, tts.fecha_emision)) <= 5
+       OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(tts.fecha_emision, INTERVAL 5 HOUR))) <= 5
+   )
+LEFT JOIN tn_tarjetavirtual_contadores ttc
+    ON ttc.id = teh.tarjeta_id
+   AND (
+       ABS(TIMESTAMPDIFF(SECOND, teh.fecha, ttc.fecha_emision)) <= 5
+       OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(ttc.fecha_emision, INTERVAL 5 HOUR))) <= 5
+   )
+SET teh.tipo_tarjeta = 'sociedades'
+WHERE teh.tipo_tarjeta IS NULL
+  AND ttc.id IS NULL;
+
+-- 7. Backfill de eventos 'Activa' por fecha_activacion contra dispositivos (hora igual o desfase -5h)
+UPDATE tn_tarjetavirtual_estados_historial teh
+INNER JOIN tn_tarjetavirtual_dispositivos d
+    ON d.tarjeta_id = teh.tarjeta_id
+   AND (
+       ABS(TIMESTAMPDIFF(SECOND, teh.fecha, d.fecha_activacion)) <= 5
+       OR ABS(TIMESTAMPDIFF(SECOND, teh.fecha, DATE_SUB(d.fecha_activacion, INTERVAL 5 HOUR))) <= 5
+   )
+SET teh.tipo_tarjeta = d.tipo_tarjeta
+WHERE teh.tipo_tarjeta IS NULL
+  AND teh.estado = 'Activa';
+
+-- 8. Verificación: revisar si quedaron registros pendientes por clasificar
+SELECT
+    CASE WHEN ttc.id IS NULL AND tts.id IS NULL THEN 'HUERFANO' ELSE 'PENDIENTE_AMBIGUO' END AS tipo,
+    COUNT(*) AS total
+FROM tn_tarjetavirtual_estados_historial teh
+LEFT JOIN tn_tarjetavirtual_contadores ttc ON ttc.id = teh.tarjeta_id
+LEFT JOIN tn_tarjetavirtual_sociedades tts ON tts.id = teh.tarjeta_id
+WHERE teh.tipo_tarjeta IS NULL
+GROUP BY tipo;

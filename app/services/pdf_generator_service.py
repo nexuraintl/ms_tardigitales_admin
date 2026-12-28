@@ -231,7 +231,8 @@ class PdfGeneratorService:
         """
         try:
             im = PILImage.open(io.BytesIO(raw_bytes)).convert("L")
-            im = im.resize((1000, 667), PILImage.Resampling.LANCZOS)
+            # Proporción exacta de la tarjeta (342 x 361.284 pt @ 4x) sin deformar ni dejar franjas blancas
+            im = PILImageOps.fit(im, (1368, 1445), method=PILImage.Resampling.LANCZOS)
             white = PILImage.new("L", im.size, 255)
             watermark = PILImage.blend(white, im, alpha=alpha)
             buf = io.BytesIO()
@@ -482,7 +483,7 @@ class PdfGeneratorService:
 '''
         svg = svg.replace('<defs>', card_clip_def, 1)
 
-        pattern_image_tag = f'<image x="135" y="12" width="342" height="361.284" xlink:href="{pattern_uri}"/>' if pattern_uri else ''
+        pattern_image_tag = f'<image x="135" y="12" width="342" height="361.284" preserveAspectRatio="none" xlink:href="{pattern_uri}"/>' if pattern_uri else ''
 
         card_elements = f'''
 <!-- Sombra tridimensional suave de la tarjeta -->
@@ -528,7 +529,11 @@ class PdfGeneratorService:
             bg_crop = None
             if pattern_bytes:
                 try:
-                    pat_im = PILImage.open(io.BytesIO(pattern_bytes)).convert("L").resize((1368, 1445), PILImage.Resampling.LANCZOS)
+                    pat_im = PILImageOps.fit(
+                        PILImage.open(io.BytesIO(pattern_bytes)).convert("L"),
+                        (1368, 1445),
+                        method=PILImage.Resampling.LANCZOS,
+                    )
                     white_bg = PILImage.new("L", pat_im.size, 255)
                     card_bg = PILImage.blend(white_bg, pat_im, alpha=0.04).convert("RGBA")
                     # Recorte exacto de la zona de la foto (x=151..151+photo_w, y=88..88+photo_h relativo a la tarjeta x=135, y=12 @ 4x)
